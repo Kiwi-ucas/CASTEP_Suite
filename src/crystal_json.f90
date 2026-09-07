@@ -47,13 +47,21 @@ contains
                 y = cif%atoms(i)%y
                 z = cif%atoms(i)%z
             end if
-            write(unit, '(a,a,a,a,f10.6,a,a,f10.6,a,a,f10.6,a)', advance='no') &
-                '    { "element": "', trim(clean_element_symbol(cif%atoms(i)%element)), '", ', &
-                '"x": ', x, ', ', &
-                '"y": ', y, ', ', &
-                '"z": ', z, ' }'
-            if (i < cif%n_atoms) write(unit, '(a)') ','
-            if (i == cif%n_atoms) write(unit, '(a)') ''
+            ! One JSON key per line so the line-oriented Fortran reader
+            ! (read_crystal_json_to_cif) can pick up each "x"/"y"/"z" field.
+            ! f14.6: Cartesian coords can exceed 1000 A in large supercells
+            ! (f10.6 overflows to "**********" for |v| >= 1000, breaking JSON).
+            write(unit, '(a)') '    {'
+            write(unit, '(a,a,a)') '      "element": "', &
+                trim(clean_element_symbol(cif%atoms(i)%element)), '",'
+            write(unit, '(a,f14.6,a)') '      "x": ', x, ','
+            write(unit, '(a,f14.6,a)') '      "y": ', y, ','
+            write(unit, '(a,f14.6)') '      "z": ', z
+            if (i < cif%n_atoms) then
+                write(unit, '(a)') '    },'
+            else
+                write(unit, '(a)') '    }'
+            end if
         end do
 
         write(unit, '(a)') '  ]'
@@ -94,7 +102,7 @@ contains
         integer, intent(out) :: iostat
         character(len=*), intent(out) :: iomsg
 
-        integer :: unit, ios, atom_idx
+        integer :: unit, ios, atom_idx, i
         character(len=512) :: line
         logical :: in_atoms
 
@@ -135,6 +143,12 @@ contains
             close(unit)
             return
         end if
+
+        ! Initialise labels to empty (gfortran zero-fills allocatable character
+        ! fields with NUL; trim() only strips spaces, so we must be explicit)
+        do i = 1, cif%n_atoms
+            cif%atoms(i)%label = ''
+        end do
 
         ! ── Second pass: parse values ──
         rewind(unit)

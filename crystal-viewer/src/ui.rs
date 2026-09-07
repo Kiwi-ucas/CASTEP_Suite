@@ -87,7 +87,7 @@ pub fn ui_system(
                         p, el, img_count)
                 ).strong());
             } else {
-                let mut base = "\u{1f5b0} Right-drag: rotate | Scroll: zoom | Click: select | 1/2/3: mode | P: proj | A: axes | B: bonds | C: cell | H: atoms | R: reset".to_string();
+                let mut base = "\u{1f5b0} Right-drag: rotate | Scroll: zoom | Click: select | 1/2/3: mode | P: proj | A: axes | B: bonds | C: cell | R: reset".to_string();
                 if let Some(ref pes) = pes_state {
                     if pes.has_energies {
                         base.push_str(" | +/-: color range");
@@ -184,11 +184,44 @@ pub fn ui_system(
                 ui.separator();
 
                 // ── Slab / vacuum / supercell: settings live in popup windows ──
+                // State rules (enforced in slab.rs + here):
+                //   bulk (no slab, no vacuum) → slab ✓, vacuum ✗, supercell all axes
+                //   in-plane (slab, no vacuum) → slab ✗, vacuum ✓, supercell out-of-plane locked
+                //   complete (slab + vacuum)   → slab ✗, vacuum ✗, supercell all axes
+                let is_bulk = crystal
+                    .as_ref()
+                    .map_or(true, |c| c.data.slab.is_none() && c.data.vacuum.is_none());
+                let in_plane = crystal
+                    .as_ref()
+                    .is_some_and(|c| crate::slab::is_inplane(&c.data));
                 ui.horizontal(|ui| {
-                    if ui.button("Slab cut").clicked() {
+                    let slab_btn = ui.add_enabled(
+                        is_bulk,
+                        egui::Button::new("Slab cut"),
+                    );
+                    if !is_bulk {
+                        slab_btn
+                            .clone()
+                            .on_hover_text(if in_plane {
+                                "Disabled: structure is already an in-plane (slab-cut) cell"
+                            } else {
+                                "Disabled: structure already has slab+vacuum (complete); reset first"
+                            });
+                    }
+                    if slab_btn.clicked() {
                         slab_state.slab_open = true;
                     }
-                    if ui.button("Vacuum").clicked() {
+                    let vac_btn = ui.add_enabled(in_plane, egui::Button::new("Vacuum"));
+                    if !in_plane {
+                        vac_btn.clone().on_hover_text(
+                            if is_bulk {
+                                "Disabled: vacuum requires an in-plane (slab-cut) cell — cut a slab first"
+                            } else {
+                                "Disabled: a vacuum layer is already applied to this cell"
+                            },
+                        );
+                    }
+                    if vac_btn.clicked() {
                         slab_state.vacuum_open = true;
                     }
                     if ui.button("Supercell").clicked() {
@@ -740,7 +773,7 @@ pub fn ui_system(
                             }
                         });
                         ui.separator();
-                        vacuum_section_ui(ui, &mut slab_state);
+                        vacuum_section_ui(ui, &mut slab_state, crystal.as_deref());
                     });
                 });
             let vac_rect = vac_resp.response.rect;
@@ -1156,7 +1189,7 @@ fn slab_section_ui(ui: &mut egui::Ui, s: &mut SlabState, c: Option<&crate::Cryst
             s.thick_dirty = true;
         }
         if s.thickness == 0.0 {
-            ui.label("(0 = 3\u{00b7}period)");
+            ui.label("(0 = 1 layer)");
         }
     });
     // Live d_hkl / layer period
@@ -1294,7 +1327,13 @@ fn slab_section_ui(ui: &mut egui::Ui, s: &mut SlabState, c: Option<&crate::Cryst
             s.preview_slab = !s.preview_slab;
             s.preview_vacuum = false;
         }
-        if ui.button("Apply slab").clicked() {
+        // State rule: slab cut only applies to a complete (bulk) cell.
+        let slab_allowed = c.as_ref().map_or(true, |c| c.data.slab.is_none() && c.data.vacuum.is_none());
+        let apply = ui.add_enabled(slab_allowed, egui::Button::new("Apply slab"));
+        if !slab_allowed {
+            apply.clone().on_hover_text("Disabled: slab cut needs a complete (bulk) cell, not an in-plane or slab+vacuum cell");
+        }
+        if apply.clicked() {
             s.req_slab = true;
         }
     });
@@ -1305,7 +1344,9 @@ fn slab_section_ui(ui: &mut egui::Ui, s: &mut SlabState, c: Option<&crate::Cryst
 }
 
 /// Vacuum settings content — shown in the "Vacuum" popup window.
-fn vacuum_section_ui(ui: &mut egui::Ui, s: &mut SlabState) {
+/// State rule: a vacuum layer can only be added to an in-plane (slab-cut)
+/// cell, so "Apply vacuum" is disabled on a complete (bulk) cell.
+fn vacuum_section_ui(ui: &mut egui::Ui, s: &mut SlabState, c: Option<&crate::CrystalStore>) {
     ui.horizontal(|ui| {
         ui.label("Thick V (\u{c5})");
         let r = ui.add(
@@ -1376,7 +1417,14 @@ fn vacuum_section_ui(ui: &mut egui::Ui, s: &mut SlabState) {
             s.preview_vacuum = !s.preview_vacuum;
             s.preview_slab = false;
         }
-        if ui.button("Apply vacuum").clicked() {
+        // State rule: vacuum requires an in-plane (slab-cut, not yet
+        // vacuum-padded) cell — i.e. slab present, vacuum NOT yet applied.
+        let vac_allowed = c.as_ref().is_some_and(|c| c.data.slab.is_some() && c.data.vacuum.is_none());
+        let apply = ui.add_enabled(vac_allowed, egui::Button::new("Apply vacuum"));
+        if !vac_allowed {
+            apply.clone().on_hover_text("Disabled: vacuum needs an in-plane (slab-cut, no-vacuum) cell");
+        }
+        if apply.clicked() {
             s.req_vacuum = true;
         }
         if ui.add_enabled(
@@ -1400,14 +1448,43 @@ fn vacuum_section_ui(ui: &mut egui::Ui, s: &mut SlabState) {
 /// own edges (boxes side by side) plus all atom copies so the tiling is
 /// visible; only "Apply" merges the boxes into one cube.
 fn supercell_section_ui(ui: &mut egui::Ui, s: &mut SlabState, c: Option<&crate::CrystalStore>) {
+    // State rule: on an in-plane (slab/vacuum) cell the out-of-plane axis is
+    // locked to 1 — only the two in-plane directions can be expanded.
+    let oop = c.and_then(|c| crate::slab::outofplane_axis(&c.data));
+    if oop == Some(1) {
+        s.sc_x = 1;
+    } else if oop == Some(2) {
+        s.sc_y = 1;
+    } else if oop == Some(3) {
+        s.sc_z = 1;
+    }
+    fn axis_label(axis: u8) -> &'static str {
+        match axis {
+            1 => "x (a)",
+            2 => "y (b)",
+            _ => "z (c)",
+        }
+    }
     ui.horizontal(|ui| {
-        ui.label("x");
-        ui.add(egui::DragValue::new(&mut s.sc_x).range(1..=8));
-        ui.label("y");
-        ui.add(egui::DragValue::new(&mut s.sc_y).range(1..=8));
-        ui.label("z");
-        ui.add(egui::DragValue::new(&mut s.sc_z).range(1..=8));
+        ui.label(egui::RichText::new(axis_label(1)).strong());
+        ui.add_enabled(oop != Some(1), egui::DragValue::new(&mut s.sc_x).range(1..=8));
+        ui.label(egui::RichText::new(axis_label(2)).strong());
+        ui.add_enabled(oop != Some(2), egui::DragValue::new(&mut s.sc_y).range(1..=8));
+        ui.label(egui::RichText::new(axis_label(3)).strong());
+        ui.add_enabled(oop != Some(3), egui::DragValue::new(&mut s.sc_z).range(1..=8));
     });
+    if oop.is_some() {
+        let letter = match oop {
+            Some(1) => "x",
+            Some(2) => "y",
+            _ => "z",
+        };
+        ui.label(
+            egui::RichText::new(format!("in-plane cell: {letter} locked to 1 (out-of-plane)"))
+                .weak()
+                .color(egui::Color32::GRAY),
+        );
+    }
     let n = s.sc_x.max(1) * s.sc_y.max(1) * s.sc_z.max(1);
     if let Some(c) = c {
         let atoms = c.data.atoms.len();

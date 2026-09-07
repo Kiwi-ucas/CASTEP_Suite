@@ -161,8 +161,8 @@ module castep_config
 
     !! Atom data type
     type :: atom_t
-        character(len=12) :: label
-        character(len=6)  :: element
+        character(len=12) :: label = ''
+        character(len=6)  :: element = ''
         real(dp) :: x, y, z
     end type atom_t
 

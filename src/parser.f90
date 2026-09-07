@@ -148,6 +148,17 @@ contains
         end if
     end subroutine parse_textfield_body
 
+    pure function lowercase_char(ch) result(res)
+        !! Convert a single character to lowercase
+        character(len=1), intent(in) :: ch
+        character(len=1) :: res
+        if (ch >= 'A' .and. ch <= 'Z') then
+            res = char(iachar(ch) - iachar('A') + iachar('a'))
+        else
+            res = ch
+        end if
+    end function lowercase_char
+
     subroutine parse_pdb_inline(filename, data, iostat, iomsg)
         !! Parse PDB format: CRYST1 record for cell, ATOM/HETATM records for atoms
         !! All coordinates are Cartesian (Angstrom).
@@ -158,6 +169,7 @@ contains
 
         integer :: ios, iunit, n_atoms
         character(len=256) :: line
+        character(len=16) :: aname
         logical :: file_found
 
         iostat = 0
@@ -227,6 +239,18 @@ contains
                 ! Element symbol: columns 77-78 (right-justified)
                 data%atoms(n_atoms)%element = line(77:78)
                 data%atoms(n_atoms)%element = adjustl(data%atoms(n_atoms)%element)
+                ! Fallback: if element column is empty, derive from atom name
+                ! (PDB convention: first 1-2 chars of atom name = element)
+                if (len_trim(data%atoms(n_atoms)%element) == 0) then
+                    aname = line(13:16)
+                    aname = adjustl(aname)
+                    if (len_trim(aname) >= 2) then
+                        ! Two-letter element: uppercase first + lowercase second
+                        data%atoms(n_atoms)%element = aname(1:1) // lowercase_char(aname(2:2))
+                    else if (len_trim(aname) == 1) then
+                        data%atoms(n_atoms)%element = aname(1:1)
+                    end if
+                end if
 
                 ! Atom name: columns 13-16
                 data%atoms(n_atoms)%label = adjustl(line(13:16))
@@ -611,8 +635,13 @@ contains
                             call grow_atoms(data%atoms, n - 1, max(2 * size(data%atoms), n), ios)
                             if (ios /= 0) exit
                         end if
-                        call copy_str_no_quotes(row_vals(idx_col(1)), data%atoms(n)%label)
-                        call copy_str_no_quotes(row_vals(idx_col(2)), data%atoms(n)%element)
+                        if (idx_col(1) > 0) then
+                            call copy_str_no_quotes(row_vals(idx_col(1)), data%atoms(n)%label)
+                        end if
+                        data%atoms(n)%element = ''
+                        if (idx_col(2) > 0) then
+                            call copy_str_no_quotes(row_vals(idx_col(2)), data%atoms(n)%element)
+                        end if
                         call strip_uncertainty(row_vals(idx_col(3)), clean_val)
                         read(clean_val, *, iostat=ios) data%atoms(n)%x
                         if (ios /= 0) then; n = n - 1; n_warn_atom = n_warn_atom + 1; cycle; end if

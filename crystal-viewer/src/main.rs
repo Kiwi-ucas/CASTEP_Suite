@@ -27,6 +27,21 @@ fn main() {
     // (mode 8: Export PLY / E key, Bevy-native render export).
     eprintln!("[viewer] build v0.3.5+bevyrender (mode 8: Export PLY / Render with Bevy)");
 
+    // Headless structure-build mode: apply slab / vacuum / supercell builders
+    // to a structure JSON and write the result — no window, no GPU.
+    //   crystal-viewer --build INPUT.json [--slab h,k,l,s,T[,u,v,basis,orth]]
+    //                          [--slab-uv ui,uj,uk,vi,vj,vk]
+    //                          [--vacuum axis,V[,pos]]
+    //                          [--supercell x,y,z] [--out OUT.json]
+    //                          [--order slab,vacuum,supercell]
+    // Steps run in --order order (default: slab, vacuum, supercell);
+    // vacuum must come after slab. s/T are in Å (T = layer span: N = round(T/d)+1 layers; T=0 → 1 layer);
+    // basis 0=primitive 1=orthogonal 2=conventional; axis 1=a 2=b 3=c;
+    // both 0/1; pos 0..=1.
+    if args.get(1).is_some_and(|s| s == "--build") {
+        std::process::exit(run_build_mode(&args));
+    }
+
     App::new()
         .add_plugins(DefaultPlugins)
         .add_plugins(bevy_egui::EguiPlugin)
@@ -244,7 +259,8 @@ pub struct SlabState {
     /// s as a fraction of the layer period (gidx·d_hkl); synced with
     /// `start_str` (the last-edited field wins; see the dirty flags).
     pub s_frac_str: String,
-    /// Slab thickness in Å (0 → 3·d_hkl).
+    /// Slab layer span in Å: distance between the first and last of the
+    /// N kept layers, where N = round(T/d_true)+1 (T = 0 → single layer).
     pub thickness: f32,
     /// T as a fraction of the layer period; synced with `thickness`.
     pub t_frac_str: String,
@@ -326,7 +342,7 @@ impl Default for SlabState {
             l_str: "1".into(),
             start_str: String::new(),
             s_frac_str: String::new(),
-            thickness: 0.0, // 0 → 3·d_hkl
+            thickness: 0.0, // 0 → single layer
             t_frac_str: String::new(),
             u: 1,
             v: 1,
@@ -1119,9 +1135,9 @@ fn apply_vacuum_system(
 
 /// Apply the requested supercell expansion (panel or
 /// CRYSTAL_VIEWER_AUTO_SUPERCELL). Multiplies the current cell by
-/// (sc_x, sc_y, sc_z) along a/b/c — for a slab+vacuum structure this
-/// superlayers the cut region (a c-superlaced slab stack keeps its
-/// vacuum gaps).
+/// (sc_x, sc_y, sc_z) along a/b/c. On an in-plane (slab/vacuum) cell the
+/// out-of-plane axis is locked to 1 — only the two in-plane directions
+/// may be expanded (enforced in `slab::build_supercell`).
 /// The merged box (internal edges gone) appears only after this apply;
 /// the live preview keeps every original cell's own edges.
 fn apply_supercell_system(
@@ -2330,9 +2346,8 @@ fn display_mode_system(
     if keys.just_pressed(KeyCode::KeyA) {
         display.show_axes = !display.show_axes;
     }
-    if keys.just_pressed(KeyCode::KeyH) {
-        display.show_atoms = !display.show_atoms;
-    }
+    // Note: hiding/showing atoms is done via the "Hide Atoms"/"Show Atoms"
+    // button in the left panel (not a keyboard key), so no key toggle here.
 }
 
 /// Apply the hide/show-atoms flag to every atom entity (change-detected so
@@ -3096,4 +3111,359 @@ fn apply_render_params(
             }
         }
     }
+}
+
+// ─── Headless --build mode ───────────────────────────────────────────────────
+//
+// Usage:
+//   crystal-viewer --build INPUT.json \
+//       [--slab h,k,l,s,T[,u,v,basis,orth]]
+//       [--slab-uv ui,uj,uk,vi,vj,vk]
+//       [--vacuum axis,V[,pos]]
+//       [--supercell x,y,z]
+//       [--out OUT.json]
+//
+// Applies transforms in the given --order (default: slab → vacuum → supercell;
+// vacuum must always follow slab when both are present).
+// No window or GPU is opened; exits after writing the result JSON.
+fn run_build_mode(args: &[String]) -> i32 {
+    use crystal::{CrystalData, InPlaneBasis};
+
+    let mut input: Option<String> = None;
+    let mut slab_spec: Option<String> = None;
+    let mut slab_uv_spec: Option<String> = None;
+    let mut vacuum_spec: Option<String> = None;
+    let mut supercell_spec: Option<String> = None;
+    let mut out_path: Option<String> = None;
+    let mut order_spec: Option<String> = None;
+    let mut snap = false;
+
+    let mut i = 2; // args[0]=bin, args[1]="--build"
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--slab" => {
+                slab_spec = match args.get(i + 1) {
+                    Some(v) => { i += 2; Some(v.clone()) }
+                    None => { eprintln!("viewer --build: missing value for --slab"); return 2; }
+                }
+            }
+            "--slab-uv" => {
+                slab_uv_spec = match args.get(i + 1) {
+                    Some(v) => { i += 2; Some(v.clone()) }
+                    None => { eprintln!("viewer --build: missing value for --slab-uv"); return 2; }
+                }
+            }
+            "--vacuum" => {
+                vacuum_spec = match args.get(i + 1) {
+                    Some(v) => { i += 2; Some(v.clone()) }
+                    None => { eprintln!("viewer --build: missing value for --vacuum"); return 2; }
+                }
+            }
+            "--supercell" => {
+                supercell_spec = match args.get(i + 1) {
+                    Some(v) => { i += 2; Some(v.clone()) }
+                    None => { eprintln!("viewer --build: missing value for --supercell"); return 2; }
+                }
+            }
+            "--out" => {
+                out_path = match args.get(i + 1) {
+                    Some(v) => { i += 2; Some(v.clone()) }
+                    None => { eprintln!("viewer --build: missing value for --out"); return 2; }
+                }
+            }
+            "--order" => {
+                order_spec = match args.get(i + 1) {
+                    Some(v) => { i += 2; Some(v.clone()) }
+                    None => { eprintln!("viewer --build: missing value for --order"); return 2; }
+                }
+            }
+            "--snap" => {
+                snap = true;
+                i += 1;
+            }
+            s if s.starts_with('-') => {
+                eprintln!("viewer --build: unknown flag: {s}");
+                return 2;
+            }
+            s => {
+                if input.is_some() {
+                    eprintln!("viewer --build: unexpected argument: {s}");
+                    return 2;
+                }
+                input = Some(s.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    // ── step order (default: slab, vacuum, supercell; vacuum must follow
+    //    slab). Users may reorder slab/supercell; the state rules inside
+    //    the builders (slab only on bulk, vacuum only on in-plane, no
+    //    out-of-plane supercell on an in-plane state) are enforced at
+    //    apply time. A slab step requires a vacuum step in the command
+    //    (checked below), so an in-plane cell never reaches the export.
+    let order_spec_provided = order_spec.is_some();
+    let order: Vec<String> = match order_spec {
+        Some(spec) => spec
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        None => vec!["slab".into(), "vacuum".into(), "supercell".into()],
+    };
+    {
+        let known = ["slab", "vacuum", "supercell"];
+        for s in &order {
+            if !known.contains(&s.as_str()) {
+                eprintln!("viewer --build: --order step '{s}' must be one of: slab, vacuum, supercell");
+                return 2;
+            }
+        }
+        let unique: std::collections::HashSet<&String> = order.iter().collect();
+        if unique.len() != order.len() {
+            eprintln!("viewer --build: --order lists a step more than once");
+            return 2;
+        }
+        let s_at = order.iter().position(|s| s == "slab");
+        let v_at = order.iter().position(|s| s == "vacuum");
+        if let (Some(s_pos), Some(v_pos)) = (s_at, v_at) {
+            if v_pos < s_pos {
+                eprintln!("viewer --build: --order: vacuum must come after slab");
+                return 2;
+            }
+        }
+    }
+
+    // Command-level state rule: a slab cut produces an in-plane (non-periodic)
+    // cell; the only valid exported crystal is a complete periodic cell, so a
+    // slab step requires a vacuum step in the same command (not necessarily
+    // adjacent — in-plane supercells may run in between). If --order is given,
+    // both steps must actually be listed in it; otherwise an in-plane cell
+    // would reach the export step. The in-plane-only supercell restriction
+    // between slab and vacuum is enforced at apply time by build_supercell
+    // (out-of-plane axis locked to 1 until a vacuum exists).
+    let slab_step = slab_spec.is_some()
+        && (!order_spec_provided || order.iter().any(|s| s == "slab"));
+    let vacuum_step = vacuum_spec.is_some()
+        && (!order_spec_provided || order.iter().any(|s| s == "vacuum"));
+    if slab_step && !vacuum_step {
+        eprintln!("viewer --build: --slab requires --vacuum: a slab cut alone leaves an in-plane, \
+                   non-periodic cell; add --vacuum axis,V[,pos] so the output is a complete periodic cell.");
+        return 2;
+    }
+
+    let input = match input {
+        Some(p) => p,
+        None => {
+            eprintln!("viewer --build: missing input JSON file\nusage: crystal-viewer --build INPUT.json [options]");
+            return 2;
+        }
+    };
+
+    let mut data = match CrystalData::from_json(&input) {
+        Ok(d) => d,
+        Err(e) => { eprintln!("viewer --build: failed to read {input}: {e}"); return 1; }
+    };
+
+    // ── apply transforms in the requested order ──
+    for step in &order {
+        match step.as_str() {
+            "slab" => {
+                let spec = match &slab_spec { Some(s) => s, None => continue };
+                let parts: Vec<&str> = spec.split(',').map(|s| s.trim()).collect();
+                if parts.len() < 5 {
+                    eprintln!("viewer --build: --slab expects h,k,l,s,T[,u,v,basis,orth]; \
+                               s and T are required (got {n} field(s): {spec})",
+                        n = parts.len());
+                    return 2;
+                }
+                let mut p = slab::SlabParams::default();
+                p.h = match parts[0].parse::<i32>() {
+                    Ok(v) => v,
+                    Err(_) => { eprintln!("viewer --build: --slab h must be an integer, got: {}", parts[0]); return 2; }
+                };
+                p.k = match parts[1].parse::<i32>() {
+                    Ok(v) => v,
+                    Err(_) => { eprintln!("viewer --build: --slab k must be an integer, got: {}", parts[1]); return 2; }
+                };
+                p.l = match parts[2].parse::<i32>() {
+                    Ok(v) => v,
+                    Err(_) => { eprintln!("viewer --build: --slab l must be an integer, got: {}", parts[2]); return 2; }
+                };
+                p.start_ang = match parts[3].parse::<f32>() {
+                    Ok(v) => v,
+                    Err(_) => { eprintln!("viewer --build: --slab s (start, Å) must be a number, got: {}", parts[3]); return 2; }
+                };
+                p.thickness_ang = match parts[4].parse::<f32>() {
+                    Ok(v) => v,
+                    Err(_) => { eprintln!("viewer --build: --slab T (thickness, Å) must be a number, got: {}", parts[4]); return 2; }
+                };
+                // Optional fields: empty string = skip (keep default).
+                if parts.len() > 5 && !parts[5].is_empty() {
+                    p.u = match parts[5].parse::<u8>() {
+                        Ok(v) => v.max(1),
+                        Err(_) => { eprintln!("viewer --build: --slab u must be a positive integer, got: {}", parts[5]); return 2; }
+                    };
+                }
+                if parts.len() > 6 && !parts[6].is_empty() {
+                    p.v = match parts[6].parse::<u8>() {
+                        Ok(v) => v.max(1),
+                        Err(_) => { eprintln!("viewer --build: --slab v must be a positive integer, got: {}", parts[6]); return 2; }
+                    };
+                }
+                if parts.len() > 7 && !parts[7].is_empty() {
+                    p.basis = match parts[7].parse::<u8>() {
+                        Ok(v) => InPlaneBasis::from_u8(v),
+                        Err(_) => { eprintln!("viewer --build: --slab basis must be 0, 1, or 2, got: {}", parts[7]); return 2; }
+                    };
+                }
+                if parts.len() > 8 && !parts[8].is_empty() {
+                    p.orth_idx = match parts[8].parse::<u8>() {
+                        Ok(v) => v,
+                        Err(_) => { eprintln!("viewer --build: --slab orth index must be an integer, got: {}", parts[8]); return 2; }
+                    };
+                }
+                if let Some(uv) = &slab_uv_spec {
+                    let uvp: Vec<&str> = uv.split(',').map(|s| s.trim()).collect();
+                    if uvp.len() != 6 {
+                        eprintln!("viewer --build: --slab-uv expects ui,uj,uk,vi,vj,vk, got: {uv}");
+                        return 2;
+                    }
+                    let parse3 = |lo: usize| -> Result<[i32; 3], String> {
+                        let mut arr = [0i32; 3];
+                        for k in 0..3 {
+                            arr[k] = uvp[lo + k].parse::<i32>().map_err(|_| "bad int".to_string())?;
+                        }
+                        Ok(arr)
+                    };
+                    match (parse3(0), parse3(3)) {
+                        (Ok(uv), Ok(vv)) => { p.u_vec = Some(uv); p.v_vec = Some(vv); }
+                        _ => { eprintln!("viewer --build: --slab-uv parse failed: {uv}"); return 2; }
+                    }
+                }
+                // --snap: snap s to the nearest atomic layer. If s already sits
+                // on a layer plane it is kept unchanged (manual mid-vacuum cuts
+                // remain possible by omitting --snap).
+                if snap {
+                    if slab::slab_layer_at(&data, p.h, p.k, p.l, p.start_ang) {
+                        eprintln!("viewer --build: --snap: s {:.4} A already on a layer plane; kept", p.start_ang);
+                    } else {
+                        let up = slab::slab_layer_snap(&data, p.h, p.k, p.l, p.start_ang, true);
+                        let down = slab::slab_layer_snap(&data, p.h, p.k, p.l, p.start_ang, false);
+                        match (up, down) {
+                            (Some(u), Some(d)) => {
+                                let snapped = if u - p.start_ang <= p.start_ang - d { u } else { d };
+                                eprintln!("viewer --build: --snap: s snapped {:.4} -> {:.4} A (nearest layer)", p.start_ang, snapped);
+                                p.start_ang = snapped;
+                            }
+                            (Some(u), None) => {
+                                eprintln!("viewer --build: --snap: s snapped {:.4} -> {:.4} A (no layer below)", p.start_ang, u);
+                                p.start_ang = u;
+                            }
+                            (None, Some(d)) => {
+                                eprintln!("viewer --build: --snap: s snapped {:.4} -> {:.4} A (no layer above)", p.start_ang, d);
+                                p.start_ang = d;
+                            }
+                            (None, None) => {
+                                eprintln!("viewer --build: --snap: no layer found near s={:.4} A; kept", p.start_ang);
+                            }
+                        }
+                    }
+                }
+                match slab::build_slab(&data, &p) {
+                    Ok(d) => data = d,
+                    Err(e) => { eprintln!("viewer --build: slab failed: {e}"); return 1; }
+                }
+            }
+            "vacuum" => {
+                let spec = match &vacuum_spec { Some(s) => s, None => continue };
+                let parts: Vec<&str> = spec.split(',').map(|s| s.trim()).collect();
+                if parts.len() < 2 {
+                    eprintln!("viewer --build: --vacuum expects axis,V[,pos], got: {spec}");
+                    return 2;
+                }
+                // Axis token: x/y/z (Cartesian intuition) or 1/2/3 (a/b/c).
+                let axis: u8 = match parts[0].to_ascii_lowercase().as_str() {
+                    "x" | "1" => 1,
+                    "y" | "2" => 2,
+                    "z" | "3" => 3,
+                    _ => { eprintln!("viewer --build: --vacuum axis must be x, y, or z (or 1/2/3), got: {}", parts[0]); return 2; }
+                };
+                let thickness = match parts[1].parse::<f32>() {
+                    Ok(v) if v.is_finite() => v,
+                    _ => { eprintln!("viewer --build: --vacuum V (thickness, Å) must be a finite number, got: {}", parts[1]); return 2; }
+                };
+                // pos ∈ [0,1]: fraction of the vacuum below the slab.
+                // 0 (default) = all vacuum on top (atoms at bottom).
+                // 0.5 = vacuum split evenly. 1.0 = all vacuum below.
+                let position = match parts.get(2) {
+                    None => 0.0,
+                    Some(s) if s.is_empty() => 0.0,
+                    Some(s) => match s.parse::<f32>() {
+                        Ok(v) if v.is_finite() => v.clamp(0.0, 1.0),
+                        _ => { eprintln!("viewer --build: --vacuum pos (0..=1) must be a number, got: {s}"); return 2; }
+                    },
+                };
+                let vp = slab::VacuumParams { axis, thickness_ang: thickness, both_sides: false, position };
+                match slab::build_vacuum(&data, &vp) {
+                    Ok(d) => data = d,
+                    Err(e) => { eprintln!("viewer --build: vacuum failed: {e}"); return 1; }
+                }
+            }
+            "supercell" => {
+                let spec = match &supercell_spec { Some(s) => s, None => continue };
+                let parts: Vec<&str> = spec.split(',').map(|s| s.trim()).collect();
+                if parts.len() != 3 {
+                    eprintln!("viewer --build: --supercell expects x,y,z, got: {spec}");
+                    return 2;
+                }
+                let sp = slab::SupercellParams {
+                    x: match parts[0].parse::<i32>() {
+                        Ok(v) => v.max(1),
+                        Err(_) => { eprintln!("viewer --build: --supercell x must be an integer, got: {}", parts[0]); return 2; }
+                    },
+                    y: match parts[1].parse::<i32>() {
+                        Ok(v) => v.max(1),
+                        Err(_) => { eprintln!("viewer --build: --supercell y must be an integer, got: {}", parts[1]); return 2; }
+                    },
+                    z: match parts[2].parse::<i32>() {
+                        Ok(v) => v.max(1),
+                        Err(_) => { eprintln!("viewer --build: --supercell z must be an integer, got: {}", parts[2]); return 2; }
+                    },
+                };
+                match slab::build_supercell(&data, &sp) {
+                    Ok(d) => data = d,
+                    Err(e) => { eprintln!("viewer --build: supercell failed: {e}"); return 1; }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    // ── write output ──
+    let out = out_path.unwrap_or_else(|| {
+        let stem = std::path::Path::new(&input)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("structure");
+        let dir = std::path::Path::new(&input)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| ".".to_string());
+        if dir == "." { format!("{stem}_built.json") } else { format!("{dir}/{stem}_built.json") }
+    });
+
+    if let Err(e) = data.write_to_file(&out) {
+        eprintln!("viewer --build: failed to write {out}: {e}");
+        return 1;
+    }
+
+    let lat = &data.lattice;
+    println!("ok=true");
+    println!("output={out}");
+    println!("atoms={}", data.atoms.len());
+    println!("lattice_a={:.4} lattice_b={:.4} lattice_c={:.4}", lat.a, lat.b, lat.c);
+    0
 }

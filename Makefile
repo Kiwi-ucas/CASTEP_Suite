@@ -10,7 +10,10 @@ TARGET  = CASTEP_Suite
 VIEWER_DIR    = crystal-viewer
 VIEWER_TARGET = $(VIEWER_DIR)/target/release/crystal-viewer
 
-.PHONY: all clean run debug fortran viewer
+MCP_DIR    = castepsuite-mcp
+MCP_TARGET = $(MCP_DIR)/target/release/castepsuite-mcp
+
+.PHONY: all clean run debug fortran viewer mcp mcp-release
 
 all: $(TARGET)
 	@if command -v cargo > /dev/null 2>&1; then \
@@ -23,6 +26,16 @@ viewer:
 	@echo "  Building crystal-viewer..."
 	@cargo build --release --manifest-path $(VIEWER_DIR)/Cargo.toml
 	@du -sh $(VIEWER_DIR)/target/release/crystal-viewer
+
+mcp:
+	@echo "  Building castepsuite-mcp (debug)..."
+	@cargo build --manifest-path $(MCP_DIR)/Cargo.toml
+	@echo "  Binary: $(MCP_DIR)/target/debug/castepsuite-mcp"
+
+mcp-release:
+	@echo "  Building castepsuite-mcp (release)..."
+	@cargo build --release --manifest-path $(MCP_DIR)/Cargo.toml
+	@du -sh $(MCP_TARGET)
 
 $(OBJDIR):
 	@mkdir -p $(OBJDIR)
@@ -38,6 +51,7 @@ $(TARGET): $(SRCDIR)/config.f90 $(SRCDIR)/term_utils.f90 $(SRCDIR)/symmetry.f90 
            $(SRCDIR)/thermodynamics.f90 $(SRCDIR)/castep_vib.f90 \
            $(SRCDIR)/pes.f90 \
            $(SRCDIR)/poscastep_menu.f90 \
+           $(SRCDIR)/headless_cli.f90 \
            $(SRCDIR)/main.f90 \
            | $(OBJDIR)
 	@$(FC) $(FCFLAGS) -J$(OBJDIR) -c -o $(OBJDIR)/config.o $(SRCDIR)/config.f90
@@ -60,6 +74,7 @@ $(TARGET): $(SRCDIR)/config.f90 $(SRCDIR)/term_utils.f90 $(SRCDIR)/symmetry.f90 
 	@$(FC) $(FCFLAGS) -I$(OBJDIR) -J$(OBJDIR) -c -o $(OBJDIR)/castep_vib.o $(SRCDIR)/castep_vib.f90
 	@$(FC) $(FCFLAGS) -I$(OBJDIR) -J$(OBJDIR) -c -o $(OBJDIR)/pes.o $(SRCDIR)/pes.f90
 	@$(FC) $(FCFLAGS) -I$(OBJDIR) -J$(OBJDIR) -c -o $(OBJDIR)/poscastep_menu.o $(SRCDIR)/poscastep_menu.f90
+	@$(FC) $(FCFLAGS) -I$(OBJDIR) -J$(OBJDIR) -c -o $(OBJDIR)/headless_cli.o $(SRCDIR)/headless_cli.f90
 	@$(FC) $(FCFLAGS) -I$(OBJDIR) -J$(OBJDIR) -c -o $(OBJDIR)/main.o $(SRCDIR)/main.f90
 	@$(FC) $(FCFLAGS) $(LDFLAGS) -o $@ $(OBJDIR)/config.o $(OBJDIR)/term_utils.o \
 	    $(OBJDIR)/symmetry.o $(OBJDIR)/parser.o $(OBJDIR)/cell_writer.o \
@@ -68,7 +83,7 @@ $(TARGET): $(SRCDIR)/config.f90 $(SRCDIR)/term_utils.f90 $(SRCDIR)/symmetry.f90 
 	    $(OBJDIR)/dos_compute.o $(OBJDIR)/dos_plotter.o $(OBJDIR)/cli_menu.o \
 	    $(OBJDIR)/phonon_dos.o $(OBJDIR)/polarizability.o $(OBJDIR)/phonon_modes.o \
 	    $(OBJDIR)/crystal_json.o $(OBJDIR)/thermodynamics.o $(OBJDIR)/castep_vib.o \
-	    $(OBJDIR)/pes.o $(OBJDIR)/poscastep_menu.o $(OBJDIR)/main.o
+	    $(OBJDIR)/pes.o $(OBJDIR)/poscastep_menu.o $(OBJDIR)/headless_cli.o $(OBJDIR)/main.o
 
 fortran: $(SRCDIR)/config.f90 $(SRCDIR)/term_utils.f90 $(SRCDIR)/symmetry.f90 \
 	           $(SRCDIR)/parser.f90 \
@@ -79,7 +94,7 @@ fortran: $(SRCDIR)/config.f90 $(SRCDIR)/term_utils.f90 $(SRCDIR)/symmetry.f90 \
 	           $(SRCDIR)/phonon_dos.f90 $(SRCDIR)/polarizability.f90 \
 	           $(SRCDIR)/phonon_modes.f90 $(SRCDIR)/crystal_json.f90 \
 	           $(SRCDIR)/thermodynamics.f90 $(SRCDIR)/castep_vib.f90 \
-	           $(SRCDIR)/pes.f90 $(SRCDIR)/poscastep_menu.f90 \
+	           $(SRCDIR)/pes.f90 $(SRCDIR)/poscastep_menu.f90 $(SRCDIR)/headless_cli.f90 \
 	           $(SRCDIR)/main.f90 \
 	           | $(OBJDIR)
 	@$(FC) $(FCFLAGS) -J$(OBJDIR) -c -o $(OBJDIR)/config.o $(SRCDIR)/config.f90
@@ -102,6 +117,7 @@ fortran: $(SRCDIR)/config.f90 $(SRCDIR)/term_utils.f90 $(SRCDIR)/symmetry.f90 \
 	@$(FC) $(FCFLAGS) -I$(OBJDIR) -J$(OBJDIR) -c -o $(OBJDIR)/castep_vib.o $(SRCDIR)/castep_vib.f90
 	@$(FC) $(FCFLAGS) -I$(OBJDIR) -J$(OBJDIR) -c -o $(OBJDIR)/pes.o $(SRCDIR)/pes.f90
 	@$(FC) $(FCFLAGS) -I$(OBJDIR) -J$(OBJDIR) -c -o $(OBJDIR)/poscastep_menu.o $(SRCDIR)/poscastep_menu.f90
+	@$(FC) $(FCFLAGS) -I$(OBJDIR) -J$(OBJDIR) -c -o $(OBJDIR)/headless_cli.o $(SRCDIR)/headless_cli.f90
 	@$(FC) $(FCFLAGS) -I$(OBJDIR) -J$(OBJDIR) -c -o $(OBJDIR)/main.o $(SRCDIR)/main.f90
 	@$(FC) $(FCFLAGS) $(LDFLAGS) -o $(TARGET) $(OBJDIR)/config.o $(OBJDIR)/term_utils.o \
 	    $(OBJDIR)/symmetry.o $(OBJDIR)/parser.o $(OBJDIR)/cell_writer.o \
@@ -110,11 +126,12 @@ fortran: $(SRCDIR)/config.f90 $(SRCDIR)/term_utils.f90 $(SRCDIR)/symmetry.f90 \
 	    $(OBJDIR)/dos_compute.o $(OBJDIR)/dos_plotter.o $(OBJDIR)/cli_menu.o \
 	    $(OBJDIR)/phonon_dos.o $(OBJDIR)/polarizability.o $(OBJDIR)/phonon_modes.o \
 	    $(OBJDIR)/crystal_json.o $(OBJDIR)/thermodynamics.o $(OBJDIR)/castep_vib.o \
-	    $(OBJDIR)/pes.o $(OBJDIR)/poscastep_menu.o $(OBJDIR)/main.o
+	    $(OBJDIR)/pes.o $(OBJDIR)/poscastep_menu.o $(OBJDIR)/headless_cli.o $(OBJDIR)/main.o
 
 clean:
 	rm -rf $(OBJDIR) $(TARGET)
 	rm -rf $(VIEWER_DIR)/target
+	rm -rf $(MCP_DIR)/target
 
 run: $(TARGET)
 	./$(TARGET)

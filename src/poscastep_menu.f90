@@ -40,6 +40,11 @@ module poscastep_menu
     private
 
     public :: run_poscastep_menu, free_cif_data
+    ! Public for the headless CLI (src/headless_cli.f90):
+    public :: write_cif_file, write_cell_simple, write_pdb_file, &
+              invert_lattice_3x3, &
+              frozen_phonon_populate_cfg, frozen_phonon_write_inputs, &
+              frozen_phonon_int_str
 
     integer, parameter :: POS_CONVERTER  = 0
     integer, parameter :: POS_BANDS      = 1
@@ -1640,23 +1645,41 @@ contains
             cif%atoms(i)%y = frac(2)
             cif%atoms(i)%z = frac(3)
         end do
+        cif%positions_fractional = .true.
     end subroutine convert_to_fractional
 
 
     subroutine write_cif_file(data, filename, iostat, iomsg)
-        !! Write cif_data_t as a standard CIF file
-        type(cif_data_t), intent(in) :: data
+        !! Write cif_data_t as a standard CIF file.
+        !! Cartesian input is normalized to fractional in place first, so
+        !! the output always uses the _atom_site_fract_* tags the suite
+        !! parser reads back.
+        type(cif_data_t), intent(inout) :: data
         character(len=*), intent(in) :: filename
         integer, intent(out) :: iostat
         character(len=*), intent(out) :: iomsg
 
-        integer :: iunit, ios, i
+        integer :: iunit, ios, i, ios_conv
         character(len=10) :: date_str
         character(len=8)  :: date_val
         character(len=128) :: data_name
+        character(len=32) :: label
+        character(len=8)  :: num
         integer :: n
 
         iostat = 0; iomsg = ''
+
+        ! Normalize Cartesian coordinates to fractional in place (reuse the
+        ! existing converter; the CIF output and the suite parser both use
+        ! the fractional form).
+        if (.not. data%positions_fractional) then
+            call convert_to_fractional(data, ios_conv)
+            if (ios_conv /= 0) then
+                iostat = 1
+                iomsg = 'Cannot convert Cartesian coords to fractional (zero-volume cell)'
+                return
+            end if
+        end if
 
         ! Derive data_ name from filename stem
         data_name = filename
@@ -1697,12 +1720,22 @@ contains
         write(iunit, '(a)')        'loop_'
         write(iunit, '(a)')        '_atom_site_label'
         write(iunit, '(a)')        '_atom_site_type_symbol'
+        ! Always emit the standard _atom_site_fract_* tags: the suite's
+        ! parser (parser.f90) reads only the fractional tags. Coordinates
+        ! are already normalized above when needed.
         write(iunit, '(a)')        '_atom_site_fract_x'
         write(iunit, '(a)')        '_atom_site_fract_y'
         write(iunit, '(a)')        '_atom_site_fract_z'
         do i = 1, data%n_atoms
+            label = trim(data%atoms(i)%label)
+            if (len_trim(label) == 0) then
+                ! Label not carried through the JSON round-trip: default to
+                ! <element><index> (e.g. Cu1, Cu2)
+                write(num, '(I5)') i
+                label = trim(data%atoms(i)%element) // trim(adjustl(num))
+            end if
             write(iunit, '(a,2x,a,2x,f12.6,2x,f12.6,2x,f12.6)') &
-                trim(data%atoms(i)%label), trim(data%atoms(i)%element), &
+                label, trim(data%atoms(i)%element), &
                 data%atoms(i)%x, data%atoms(i)%y, data%atoms(i)%z
         end do
 
@@ -1840,7 +1873,7 @@ contains
         ! ATOM records
         do i = 1, data%n_atoms
             atom_label = adjustl(data%atoms(i)%element)
-            write(line, '(a,i5,1x,a4,1x,a4,1x,a1,1x,i4,4x,3f8.3,2f6.2,6x,a2)') &
+            write(line, '(a,i5,1x,a4,1x,a4,1x,a1,1x,i4,4x,3f8.3,2f6.2,8x,a2)') &
                 'ATOM  ', mod(i, 99999), atom_label(1:4), 'MOL ', 'A', &
                 mod(i, 9999), data%atoms(i)%x, data%atoms(i)%y, data%atoms(i)%z, &
                 1.0, 0.0, atom_label(1:2)
@@ -2643,7 +2676,7 @@ contains
 
 
     subroutine frozen_phonon_write_inputs(cfg, modes_data, mode_idx, cart_dir, &
-                                          inv_lattice, stem, mode_str)
+                                          inv_lattice, stem, mode_str, out_base)
         type(castep_config_t), intent(inout) :: cfg
         type(phonon_modes_data_t), intent(in) :: modes_data
         integer, intent(in) :: mode_idx
@@ -2651,6 +2684,7 @@ contains
         real(dp), intent(in) :: inv_lattice(3,3)
         character(len=*), intent(in) :: stem
         character(len=*), intent(in) :: mode_str
+        character(len=*), optional, intent(in) :: out_base
 
         integer :: i, j, isign, iamp, ios, cmdstat
         real(dp) :: signed_amp, amp, dcart(3), frac_new(3)
@@ -2660,7 +2694,11 @@ contains
         integer, parameter :: N_AMP = 3
         real(dp), parameter :: FP_AMPS(N_AMP) = [0.1_dp, 0.2_dp, 0.5_dp]
 
-        base_dir = 'frozen_phonon/' // trim(stem) // '_mode' // trim(mode_str)
+        if (present(out_base)) then
+            base_dir = trim(out_base) // '/' // trim(stem) // '_mode' // trim(mode_str)
+        else
+            base_dir = 'frozen_phonon/' // trim(stem) // '_mode' // trim(mode_str)
+        end if
         call execute_command_line('mkdir -p "' // trim(base_dir) // '"', exitstat=cmdstat)
         if (cmdstat /= 0) then
             write(*, '(a)') '  Warning: could not create output directory ' // trim(base_dir)

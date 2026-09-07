@@ -213,14 +213,14 @@ All interactive plots use the alternate screen buffer — no scrollback pollutio
 
 ### 5. Plot IR Spectrum (infrared absorption)
 
-- IR absorption intensities from `.phonon` file (Gamma point)
+- IR absorption intensities from the `.castep` file (Gamma point)
 - Gaussian broadening with configurable width
 - Interactive ASCII plot, CSV export
 - Controls: same as total DOS
 
 ### 6. Plot Raman Spectrum (Raman scattering)
 
-- Raman scattering activities from `.phonon` file (Gamma point)
+- Raman scattering activities from the `.castep` file (Gamma point)
 - Gaussian broadening with configurable width
 - Interactive ASCII plot, CSV export
 - Controls: same as total DOS
@@ -236,7 +236,8 @@ All interactive plots use the alternate screen buffer — no scrollback pollutio
 - **Slab cross-section (hkl) + vacuum layer** (right panel, Cell Parameters section — for catalysis workflows):
   - *Cross-section (hkl)*: Miller indices h/k/l + slab position s (Å) + thickness T (Å; 0 = auto 3·d_hkl, live d_hkl display). Cuts along the general (hkl) surface normal, rebuilds the in-plane primitive cell, re-expresses all atoms in the new frame (c' = T along the surface normal). Preview shows a ghost cut plane + slab region; Apply rebuilds the structure and auto-saves.
   - *Vacuum layer*: thickness (default 15 Å) + direction (a/b/c, default c) + placement (top-only / split both sides). Extends the chosen axis by the vacuum thickness without touching the atomic geometry.
-  - Both are independent and order-free; the modified structure auto-saves to JSON and flows into the existing modified-structure sub-menu — zero Fortran-side changes.
+  - *Supercell*: x/y/z integer multipliers (1–8) replicate the cell. In the in-plane state (a slab cut has been applied but the vacuum layer has NOT yet been added) the out-of-plane axis is locked to 1; on a bulk cell or a complete cell (slab + vacuum already applied) all three axes are free, so a slab+vacuum cell can be superlaced along every axis including c (the catalysis stack).
+  - State rules: slab cut applies to a complete (bulk) cell; vacuum layer applies only to a slab-cut (in-plane) cell; a second slab cut or re-vacuum on an in-plane/complete cell is refused. Out-of-plane supercell expansion is refused ONLY in the in-plane state (slab-only, no vacuum yet); on a bulk or complete (slab+vacuum) cell all three axes may be enlarged (the UI disables the corresponding control when the lock applies). The modified structure auto-saves to JSON and flows into the existing modified-structure sub-menu — zero Fortran-side changes.
 - **Display modes**: 1=ball-stick, 2=space-filling, 3=wireframe; A=toggle cell axes, B=toggle bonds, C=toggle cell frame, P=toggle ortho/perspective, R=reset camera
 - **Right panel controls**: Rotation Angle DragValue (1°–90°, default 45°), Move Step DragValue (0.01–10 Å, default 0.5 Å)
 - **Cell axes**: A toggles red X/green Y/blue Z arrows from cell origin along lattice vectors (1.5× length)
@@ -310,6 +311,72 @@ Generates CASTEP single-point inputs for frozen-phonon total-energy scans direct
   └── d0.50/...
   ```
 
+
+## MCP server
+
+The `castepsuite-mcp` subproject wraps the whole suite as an [MCP](https://modelcontextprotocol.io) (Model Context Protocol) server, so an AI agent (Claude Code or any other MCP client) can drive the suite in plain language.
+
+### What MCP is, in one line
+
+MCP is a standard protocol that lets an AI app call your external tools: your client launches this server as a child process and talks to it over stdin/stdout. No port, no daemon, no API key — everything runs locally.
+
+### Prerequisites
+
+All three binaries must be built (absolute paths recommended — the client's working directory may differ from the repo):
+
+```bash
+make            # Fortran suite (./CASTEP_Suite) + viewer
+make mcp-release # castepsuite-mcp (castepsuite-mcp/target/release/castepsuite-mcp)
+```
+
+### Connect a client
+
+Register the server with **two environment variables** pointing at the Fortran suite and the viewer, and the `castepsuite-mcp` binary as the command.
+
+**Option A — project `.mcp.json`** (repo root; picked up automatically by Claude Code):
+
+```json
+{
+  "mcpServers": {
+    "castepsuite": {
+      "command": "/abs/path/to/CASTEP_Suite/castepsuite-mcp/target/release/castepsuite-mcp",
+      "env": {
+        "CASTEP_SUITE_BIN": "/abs/path/to/CASTEP_Suite/CASTEP_Suite",
+        "CASTEP_VIEWER_BIN": "/abs/path/to/CASTEP_Suite/crystal-viewer/target/release/crystal-viewer"
+      }
+    }
+  }
+}
+```
+
+**Option B — Claude Code CLI:**
+
+```bash
+claude mcp add castepsuite \
+  -e CASTEP_SUITE_BIN=/abs/path/to/CASTEP_Suite/CASTEP_Suite \
+  -e CASTEP_VIEWER_BIN=/abs/path/to/CASTEP_Suite/crystal-viewer/target/release/crystal-viewer \
+  -- /abs/path/to/CASTEP_Suite/castepsuite-mcp/target/release/castepsuite-mcp
+```
+
+**Claude Desktop / other clients:** put the same `mcpServers` JSON block in the client's MCP config file (`claude_desktop_config.json`, Zed's `mcp_servers.json`, Cline's `.cline_mcp.json`, ...).
+
+### Use it
+
+Once connected, just ask the assistant — it picks the right tool by itself:
+
+- "Generate CASTEP input for `test/Cu.cif` with task PHONON, cutoff 400 eV" → `precastep`
+- "Convert `Cu.cif` to a CASTEP `.cell` file" → `convert`
+- "Build a (001) Cu slab, add 15 Å vacuum, then a 2×2×2 supercell, export to `.cell`" → `build_structure`
+- "Plot the DOS from `Cu.bands`" → `dos` / `bands`
+
+In Claude Code, `/mcp` lists connected servers and their 14 tools: `precastep`, `bands`, `dos`, `pdos`, `phonon_dos`, `ir`, `raman`, `thermo`, `polarizability`, `frozen_phonon`, `convert`, `structure_json`, `structure_export`, `build_structure`.
+
+### Notes
+
+- Structure tools (`precastep`, `convert`, `structure_json`, `structure_export`, `build_structure`) work out of the box on plain CIF/PDB/`.cell` files.
+- Analysis tools (`bands`, `dos`, `pdos`, `phonon_dos`, `ir`, `raman`, `thermo`, `polarizability`, `frozen_phonon`) need real CASTEP/CP2K output files (`.bands`, `.phonon`, `.castep`, dipole dirs) to produce numbers; without them they return clean errors.
+- Timeouts are hardcoded per tool (30–300 s); binary paths come from the two env vars above (defaults assume a PATH lookup for the suite and a repo-relative path for the viewer).
+- `build_structure` mirrors the viewer's state rules: slab only on bulk cells, vacuum only on slab-cut cells, and the out-of-plane supercell axis is locked until a vacuum layer makes the cell complete again.
 
 ## Project structure
 

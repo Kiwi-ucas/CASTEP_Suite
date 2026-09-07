@@ -94,6 +94,12 @@ pub struct SlabMeta {
     pub u_vec: Option<[i32; 3]>,
     #[serde(default)]
     pub v_vec: Option<[i32; 3]>,
+    /// Measured true inter-layer period (Å). 0.0 in legacy JSON.
+    #[serde(default)]
+    pub period: f32,
+    /// Number of atomic layers in the slab. 0 in legacy JSON.
+    #[serde(default)]
+    pub n_layers: u32,
 }
 
 fn default_slab_uv() -> u8 {
@@ -553,6 +559,8 @@ mod tests {
                 basis: InPlaneBasis::Primitive,
                 u_vec: None,
                 v_vec: None,
+                period: 0.0,
+                n_layers: 0,
             }),
             vacuum: None,
             supercell: None,
@@ -714,13 +722,26 @@ mod tests {
 
     #[test]
     fn slab_c_supercell_display_adds_top_face_copies() {
-        // c-superlaced slab: the c axis becomes periodic, so the display
-        // gains copies on the top face of the merged c-box, while the slab
-        // keeps its in-plane corner sharing.
-        let d = slab_data();
-        let previewed = crate::slab::build_supercell(&d, &crate::slab::SupercellParams { x: 1, y: 1, z: 2 }).unwrap();
+        // c-superlaced slab. NOTE: `build_supercell` now refuses to expand
+        // the out-of-plane axis of an in-plane cell (state rule), so the
+        // state below is constructed manually — it covers legacy auto-saved
+        // JSON and verifies the display path: when c is periodic, copies
+        // appear on the top face of the merged c-box while the slab keeps
+        // its in-plane corner sharing.
+        let mut d = slab_data();
+        let z_old = d.lattice.c;
+        d.lattice.c *= 2.0;
+        let mut atoms = d.atoms.clone();
+        for a in d.atoms.clone() {
+            let mut c2 = a.clone();
+            c2.z += z_old;
+            atoms.push(c2);
+        }
+        d.atoms = atoms;
+        d.supercell = Some([1, 1, 2]);
+        assert!(d.slab.is_some());
+        let previewed = d;
         assert_eq!(previewed.supercell, Some([1, 1, 2]));
-        assert!(previewed.slab.is_some());
         let (pos, _, _) = previewed.display_positions();
         assert_eq!(pos.len(), 14, "4 tiled + 10 face/edge/corner copies");
         let inv = previewed.lattice.inverse_vectors();

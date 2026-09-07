@@ -12,13 +12,32 @@ program CASTEP_Suite
         precastep_source_file, free_cif_data
     use parser, only: parse_cif_inline, parse_pdb_inline, parse_cell_inline, &
         clean_element_symbol
+    use headless_cli, only: run_headless_cli
     implicit none
 
-    integer :: istat, ios, mode_choice
-    logical :: should_exit
-    character(len=MAX_LINE_LEN) :: input
+    integer :: hrc
 
-    do
+    ! ── Headless subcommand dispatch ────────────────────────────────────────
+    !   CASTEP_Suite <subcommand> [args]  -> runs the subcommand, then exits
+    !   CASTEP_Suite                    (no args) -> interactive menu below
+    ! run_headless_cli returns 100 only when there are no command-line
+    ! arguments (fall through to the menu); 0 = handled, 101 = usage error.
+    ! Usage errors exit non-zero so scripts and MCP wrappers can detect them.
+    call run_headless_cli(hrc)
+    if (hrc == 100) then
+        call run_interactive_suite()
+    else if (hrc /= 0) then
+        stop 1
+    end if
+
+contains
+
+    subroutine run_interactive_suite()
+        integer :: istat, ios, mode_choice
+        logical :: should_exit
+        character(len=MAX_LINE_LEN) :: input
+
+        do
         write(*, '(a)') ''
         write(*, '(a)') '  =================================='
         write(*, '(a)') '            CASTEP Suite'
@@ -60,10 +79,9 @@ program CASTEP_Suite
             end if
         case default
             write(*, '(a)') '  Invalid option. Enter 1, 2, or Q.'
-        end select
-    end do
-
-contains
+            end select
+        end do
+    end subroutine run_interactive_suite
 
     subroutine run_precastep_workflow(should_exit)
         !! PreCASTEP workflow: file recognition -> config menu -> generate .cell/.param
