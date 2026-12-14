@@ -24,6 +24,35 @@ pub struct CrystalData {
     /// — the Fortran JSON reader ignores the key.
     #[serde(default)]
     pub supercell: Option<[i32; 3]>,
+    /// Hand-made bonds (parent-atom index pairs), added in the viewer's bond
+    /// edit mode. They are the ONLY bonds the viewer draws at present (the
+    /// automatic bond generator is disabled; B is reserved for a future
+    /// neural-potential bond predictor). Metadata only — the Fortran JSON
+    /// reader ignores the key.
+    #[serde(default)]
+    pub manual_bonds: Vec<[usize; 2]>,
+    /// Per-bond endpoint image offsets, aligned one-to-one with
+    /// `manual_bonds`. Each `Some([[off_a], [off_b]])` records WHICH displayed
+    /// periodic images of the two parent atoms the user actually clicked
+    /// (fractional lattice offsets, i.e. the third value returned by
+    /// `display_positions()`). `None` marks a legacy entry without image
+    /// information, which falls back to the closest displayed image pair.
+    /// Numeric arrays only (no object keys) so the Fortran line-based JSON
+    /// reader stays unaffected.
+    #[serde(default)]
+    pub manual_bond_offsets: Vec<Option<[[f32; 3]; 2]>>,
+    /// Pairs the user removed by hand (parent-atom index pairs). Kept as a
+    /// suppression list for the future automatic/neural-potential bond
+    /// generator; nothing automatic is drawn at present. Same persistence
+    /// rules as `manual_bonds`.
+    #[serde(default)]
+    pub removed_bonds: Vec<[usize; 2]>,
+}
+
+/// True when both endpoints of an image-resolved bond point at the same
+/// image (identical fractional offsets) — such a pair is not a bond.
+fn bond_offsets_equal(o: &[[f32; 3]; 2]) -> bool {
+    (0..3).all(|k| (o[0][k] - o[1][k]).abs() < 1e-4)
 }
 
 /// In-plane 2D Bravais basis used for a slab cross-section.
@@ -259,8 +288,58 @@ pub struct DisplacementData {
 impl CrystalData {
     pub fn from_json(path: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let content = std::fs::read_to_string(path)?;
-        let data: CrystalData = serde_json::from_str(&content)?;
+        let mut data: CrystalData = serde_json::from_str(&content)?;
+        data.normalize_bond_offsets();
         Ok(data)
+    }
+
+    /// Keep `manual_bond_offsets` aligned one-to-one with `manual_bonds`
+    /// (missing entries become `None`, extra entries are truncated).
+    pub fn normalize_bond_offsets(&mut self) {
+        self.manual_bond_offsets.truncate(self.manual_bonds.len());
+        if self.manual_bond_offsets.len() < self.manual_bonds.len() {
+            self.manual_bond_offsets.resize(self.manual_bonds.len(), None);
+        }
+    }
+
+    /// Remap the hand-made/suppressed bond pairs after parent atom `deleted`
+    /// is removed from the atom list: pairs that reference it are dropped and
+    /// every remaining index above it is shifted down by one. Deleting an atom
+    /// changes the atom list, so a stale pair would otherwise point at
+    /// different atoms. `manual_bond_offsets` is filtered/reordered in lockstep
+    /// with `manual_bonds`; a same-parent pair is retained only when it is an
+    /// image-resolved bond between two DIFFERENT images (offsets differ).
+    pub fn remap_bond_overrides_after_delete(&mut self, deleted: usize) {
+        self.normalize_bond_offsets();
+        let mut bonds = Vec::with_capacity(self.manual_bonds.len());
+        let mut offsets = Vec::with_capacity(self.manual_bonds.len());
+        for (i, p) in self.manual_bonds.iter().enumerate() {
+            if p[0] == deleted || p[1] == deleted { continue; }
+            let mut q = *p;
+            if q[0] > deleted { q[0] -= 1; }
+            if q[1] > deleted { q[1] -= 1; }
+            let off = self.manual_bond_offsets.get(i).copied().flatten();
+            if q[0] == q[1] {
+                // Same-parent pairs are only meaningful as image-resolved
+                // bonds between two distinct displayed images.
+                match off {
+                    Some(o2) if !bond_offsets_equal(&o2) => {}
+                    _ => continue,
+                }
+            }
+            bonds.push(q);
+            offsets.push(off);
+        }
+        self.manual_bonds = bonds;
+        self.manual_bond_offsets = offsets;
+
+        self.removed_bonds.retain(|p| p[0] != deleted && p[1] != deleted);
+        for p in self.removed_bonds.iter_mut() {
+            if p[0] > deleted { p[0] -= 1; }
+            if p[1] > deleted { p[1] -= 1; }
+        }
+        // A parent-level suppression pair reduced to a self-pair is meaningless.
+        self.removed_bonds.retain(|p| p[0] != p[1]);
     }
 
     /// Get the cell corner vertices (8 corners)
@@ -564,6 +643,9 @@ mod tests {
             }),
             vacuum: None,
             supercell: None,
+            manual_bonds: Vec::new(),
+            manual_bond_offsets: Vec::new(),
+            removed_bonds: Vec::new(),
         }
     }
 
@@ -753,5 +835,240 @@ mod tests {
         assert!(z_fracs.iter().all(|z| *z >= -1e-3 && *z <= 1.001), "no copy may escape the box");
         // slab-only (no vacuum yet) keeps the 4 in-plane rectangle frame
         assert_eq!(previewed.display_box_edges().len(), 4);
+    }
+
+    // ── Bond-edit overrides ──────────────────────────────────────────────
+
+    /// A Fortran-written JSON (or any older file) has no bond keys — they must
+    /// default to empty, not fail the parse.
+    #[test]
+    fn bond_keys_default_to_empty_for_legacy_json() {
+        let json = r#"{
+            "lattice": {"a": 2.556, "b": 2.556, "c": 2.556,
+                        "alpha": 90.0, "beta": 90.0, "gamma": 90.0},
+            "atoms": [{"element": "Cu", "x": 0.0, "y": 0.0, "z": 0.0, "label": ""}]
+        }"#;
+        let d: CrystalData = serde_json::from_str(json).unwrap();
+        assert!(d.manual_bonds.is_empty());
+        assert!(d.manual_bond_offsets.is_empty());
+        assert!(d.removed_bonds.is_empty());
+    }
+
+    #[test]
+    fn bond_overrides_round_trip_through_json() {
+        let mut d = slab_data();
+        d.manual_bonds = vec![[0, 1], [1, 0], [0, 0]];
+        d.manual_bond_offsets = vec![
+            Some([[0.0, 0.0, 0.0], [0.5, 0.5, 0.0]]),
+            None,   // legacy entry without image information
+            Some([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+        ];
+        d.removed_bonds = vec![[1, 1]];
+        let text = serde_json::to_string(&d).unwrap();
+        let back: CrystalData = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.manual_bonds, vec![[0, 1], [1, 0], [0, 0]]);
+        assert_eq!(back.manual_bond_offsets, d.manual_bond_offsets);
+        assert_eq!(back.removed_bonds, vec![[1, 1]]);
+    }
+
+    #[test]
+    fn bond_pair_is_order_independent() {
+        assert_eq!(crate::bond_pair(3, 7), (3, 7));
+        assert_eq!(crate::bond_pair(7, 3), (3, 7));
+        assert_eq!(crate::bond_pair(5, 5), (5, 5));
+    }
+
+    #[test]
+    fn clear_bond_overrides_drops_both_lists() {
+        let mut d = slab_data();
+        d.manual_bonds = vec![[0, 1]];
+        d.manual_bond_offsets = vec![Some([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])];
+        d.removed_bonds = vec![[1, 0]];
+        let first = crate::BondEnd { parent: 1, offset: [0.0, 0.0, 0.0] };
+        let second = crate::BondEnd { parent: 0, offset: [0.0, 0.0, 0.0] };
+        let mut be = crate::BondEdit {
+            first: Some(first),
+            pending: Some((first, second)),
+            ..Default::default()
+        };
+        crate::clear_bond_overrides(&mut d, &mut be);
+        assert!(d.manual_bonds.is_empty() && d.removed_bonds.is_empty());
+        assert!(d.manual_bond_offsets.is_empty());
+        assert!(be.first.is_none());
+        assert!(be.pending.is_none());
+        assert!(be.status.contains("cleared"));
+    }
+
+    #[test]
+    fn delete_atom_remaps_bond_overrides() {
+        let mut d = slab_data();
+        d.manual_bonds = vec![[1, 3], [0, 2], [2, 4], [4, 5]];
+        d.manual_bond_offsets = vec![
+            Some([[0.0, 0.0, 0.0], [0.5, 0.5, 0.0]]),
+            None,
+            Some([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+            None,
+        ];
+        d.removed_bonds = vec![[4, 2], [0, 1], [3, 3]];
+        d.remap_bond_overrides_after_delete(2);
+        // pairs containing the deleted atom are dropped; indices above it shift down
+        assert_eq!(d.manual_bonds, vec![[1, 2], [3, 4]]);
+        assert_eq!(d.manual_bond_offsets, vec![
+            Some([[0.0, 0.0, 0.0], [0.5, 0.5, 0.0]]),
+            None,
+        ]);
+        assert_eq!(d.removed_bonds, vec![[0, 1]]);
+    }
+
+    #[test]
+    fn delete_atom_keeps_same_parent_image_bond() {
+        let mut d = slab_data();
+        d.manual_bonds = vec![[1, 1], [2, 2]];
+        d.manual_bond_offsets = vec![
+            Some([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+            None,   // legacy same-parent entry — cannot identify two images
+        ];
+        d.remap_bond_overrides_after_delete(0);
+        // [1,1] → [0,0] with distinct offsets is a real image-resolved bond;
+        // the legacy self pair [2,2] has no image information and is dropped.
+        assert_eq!(d.manual_bonds, vec![[0, 0]]);
+        assert_eq!(d.manual_bond_offsets, vec![
+            Some([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+        ]);
+    }
+
+    // ── Bond drawing rule (`bond_pairs`) ─────────────────────────────────
+
+    /// Three Cu atoms. `positions` below places 0 and 1 at 2.5 Å (inside the
+    /// Cu–Cu covalent cutoff, 2·1.28·1.2 = 3.07 Å) and 2 far away.
+    fn bond_fixture() -> CrystalData {
+        let mut d = slab_data();
+        d.atoms = vec![
+            AtomData { element: "Cu".into(), x: 0.0, y: 0.0, z: 0.0, label: String::new() },
+            AtomData { element: "Cu".into(), x: 2.5, y: 0.0, z: 0.0, label: String::new() },
+            AtomData { element: "Cu".into(), x: 8.0, y: 8.0, z: 8.0, label: String::new() },
+        ];
+        d.manual_bonds.clear();
+        d.manual_bond_offsets.clear();
+        d.removed_bonds.clear();
+        d
+    }
+
+    fn bond_positions() -> Vec<Vec3> {
+        vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(2.5, 0.0, 0.0), Vec3::new(8.0, 8.0, 8.0)]
+    }
+
+    fn bond_offsets() -> Vec<Vec3> {
+        vec![Vec3::ZERO, Vec3::ZERO, Vec3::ZERO]
+    }
+
+    /// A 4-atom FCC conventional cell (the viewer's default Cu structure):
+    /// parent 0 has 8 corner images, parents 1/2/3 have 2 face-center images
+    /// each — the exact situation where a parent-pair-only bond used to land
+    /// on an equivalent image instead of the clicked one.
+    fn cu_multi_image_fixture() -> CrystalData {
+        let a = 4.0;
+        let mut d = slab_data();
+        d.lattice = Lattice { a, b: a, c: a, alpha: 90.0, beta: 90.0, gamma: 90.0 };
+        d.positions_fractional = true;
+        d.atoms = vec![
+            AtomData { element: "Cu".into(), x: 0.0, y: 0.0, z: 0.0, label: String::new() },
+            AtomData { element: "Cu".into(), x: 0.5, y: 0.5, z: 0.0, label: String::new() },
+            AtomData { element: "Cu".into(), x: 0.5, y: 0.0, z: 0.5, label: String::new() },
+            AtomData { element: "Cu".into(), x: 0.0, y: 0.5, z: 0.5, label: String::new() },
+        ];
+        d.slab = None;
+        d.vacuum = None;
+        d.supercell = None;
+        d.manual_bonds.clear();
+        d.manual_bond_offsets.clear();
+        d.removed_bonds.clear();
+        d
+    }
+
+    fn image_index(parents: &[usize], offsets: &[Vec3], parent: usize, off: [f32; 3]) -> usize {
+        let want = Vec3::from_array(off);
+        (0..parents.len())
+            .find(|&i| parents[i] == parent && (offsets[i] - want).length() < 1e-4)
+            .unwrap_or_else(|| panic!("no image of parent {parent} at {off:?}"))
+    }
+
+    /// No hand-made bonds → nothing is drawn. In particular, the covalent
+    /// radius criterion must never add a bond on its own (B / automatic bond
+    /// detection is disabled for now).
+    #[test]
+    fn no_manual_bonds_draws_nothing() {
+        let d = bond_fixture();
+        let (pos, par, off) = (bond_positions(), vec![0usize, 1, 2], bond_offsets());
+        assert!(crate::bond_pairs(&d, &pos, &par, &off).is_empty(),
+                "no automatic bonds may be drawn, even for a close pair");
+    }
+
+    #[test]
+    fn manual_bond_is_drawn_once() {
+        let mut d = bond_fixture();
+        d.manual_bonds = vec![[0, 2]];   // 13 Å apart — allowed by hand
+        d.manual_bond_offsets = vec![None];
+        let (pos, par, off) = (bond_positions(), vec![0usize, 1, 2], bond_offsets());
+        assert_eq!(crate::bond_pairs(&d, &pos, &par, &off), vec![(0, 2)]);
+        // duplicate / reversed entries in the list still produce one bond
+        d.manual_bonds = vec![[0, 2], [2, 0]];
+        d.manual_bond_offsets = vec![None, None];
+        assert_eq!(crate::bond_pairs(&d, &pos, &par, &off), vec![(0, 2)]);
+    }
+
+    #[test]
+    fn removed_pair_is_not_drawn_and_suppression_does_not_create_bonds() {
+        let mut d = bond_fixture();
+        d.removed_bonds = vec![[0, 1]];
+        let (pos, par, off) = (bond_positions(), vec![0usize, 1, 2], bond_offsets());
+        assert!(crate::bond_pairs(&d, &pos, &par, &off).is_empty());
+        // a hand-made pair is still drawn
+        d.manual_bonds = vec![[0, 2]];
+        d.manual_bond_offsets = vec![None];
+        assert_eq!(crate::bond_pairs(&d, &pos, &par, &off), vec![(0, 2)]);
+    }
+
+    #[test]
+    fn clicked_image_pair_is_drawn_instead_of_the_closest_pair() {
+        let mut d = cu_multi_image_fixture();
+        let (pos, par, off) = d.display_positions();
+        // The user clicks the corner (1,1,0) of parent 0 and the face center
+        // (0.5,0.5,0) of parent 1. The old closest-pair rule picks one of the
+        // symmetry-equivalent (and essentially equally distant) corners.
+        let i_click = image_index(&par, &off, 0, [1.0, 1.0, 0.0]);
+        let i_other = image_index(&par, &off, 0, [0.0, 0.0, 0.0]);
+        let j_click = image_index(&par, &off, 1, [0.0, 0.0, 0.0]);
+        assert_ne!(i_click, i_other);
+        d.manual_bonds = vec![[0, 1]];
+        d.manual_bond_offsets = vec![Some([[1.0, 1.0, 0.0], [0.0, 0.0, 0.0]])];
+        assert_eq!(crate::bond_pairs(&d, &pos, &par, &off), vec![(i_click, j_click)]);
+
+        // A legacy entry without offsets keeps the old closest-pair fallback.
+        d.manual_bond_offsets = vec![None];
+        let legacy = crate::bond_pairs(&d, &pos, &par, &off);
+        assert_eq!(legacy.len(), 1);
+        let (li, lj) = legacy[0];
+        assert_eq!((par[li], par[lj]), (0, 1));
+        assert_ne!(legacy[0], (i_click, j_click),
+            "legacy fallback ignores the clicked image; the explicit path must not");
+    }
+
+    #[test]
+    fn same_parent_images_can_be_bonded() {
+        let mut d = cu_multi_image_fixture();
+        let (pos, par, off) = d.display_positions();
+        let i0 = image_index(&par, &off, 0, [0.0, 0.0, 0.0]);
+        let i1 = image_index(&par, &off, 0, [1.0, 0.0, 0.0]);
+        d.manual_bonds = vec![[0, 0]];
+        d.manual_bond_offsets = vec![Some([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])];
+        assert_eq!(crate::bond_pairs(&d, &pos, &par, &off), vec![(i0, i1)]);
+
+        // The same image at both ends is not a bond; a legacy same-parent
+        // entry has no image information and is not drawn either.
+        d.manual_bond_offsets = vec![Some([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])];
+        assert!(crate::bond_pairs(&d, &pos, &par, &off).is_empty());
+        d.manual_bond_offsets = vec![None];
+        assert!(crate::bond_pairs(&d, &pos, &par, &off).is_empty());
     }
 }

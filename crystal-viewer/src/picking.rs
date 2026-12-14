@@ -58,26 +58,6 @@ impl PickingState {
         }
     }
 
-    /// Remove all images belonging to the given parent atom
-    pub fn remove_images(&mut self, parent_idx: usize) {
-        let mut indices: Vec<usize> = (0..self.parent_indices.len())
-            .filter(|&i| self.parent_indices[i] == parent_idx)
-            .collect();
-        // Remove in descending order to avoid index shifting
-        indices.sort_unstable_by(|a, b| b.cmp(a));
-        for i in indices {
-            self.atom_entities.remove(i);
-            self.atom_positions.remove(i);
-            self.atom_material_handles.remove(i);
-            self.parent_indices.remove(i);
-        }
-        // Renumber parent indices for atoms after the removed one
-        for p in self.parent_indices.iter_mut() {
-            if *p > parent_idx {
-                *p -= 1;
-            }
-        }
-    }
 }
 
 fn build_mvp(cam_gt: &GlobalTransform, proj: &Projection) -> Mat4 {
@@ -126,6 +106,8 @@ fn nearest_atom(mvp: &Mat4, positions: &[Vec3], cursor: Vec2, vp_size: Vec2, max
 
 pub fn click_pick(
     mut picking: ResMut<PickingState>,
+    mut bond_edit: ResMut<crate::BondEdit>,
+    offsets: Res<crate::ImageOffsets>,
     mouse_btn: Res<ButtonInput<MouseButton>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     camera_q: Query<(&Camera, &GlobalTransform, &Projection), With<crate::MainCamera>>,
@@ -157,10 +139,39 @@ pub fn click_pick(
                 );
                 let mvp = build_mvp(cam_gt, proj);
                 let click_dist = vp.y * 0.06;
-                picking.selected = nearest_atom(&mvp, &picking.atom_positions, end, vp, click_dist);
-                if picking.selected >= 0 {
-                    let pos = picking.atom_positions[picking.selected as usize];
-                    println!("Selected atom {}: ({:.4}, {:.4}, {:.4})", picking.selected, pos.x, pos.y, pos.z);
+                let hit = nearest_atom(&mvp, &picking.atom_positions, end, vp, click_dist);
+                picking.selected = hit;
+                if bond_edit.is_active() {
+                    // Bond edit: two successive clicks define the two atoms of
+                    // the bond. Keep BOTH the parent atom and the clicked
+                    // periodic image (its fractional image offset): a periodic
+                    // cell shows the same parent at many equivalent images, and
+                    // the bond must connect the images the user actually
+                    // clicked (two different images of the same parent count as
+                    // two atoms).
+                    if hit < 0 {
+                        bond_edit.first = None;      // click on empty space cancels
+                    } else if (hit as usize) < picking.parent_indices.len()
+                        && (hit as usize) < offsets.0.len()
+                    {
+                        let idx = hit as usize;
+                        let end = crate::BondEnd {
+                            parent: picking.parent_indices[idx],
+                            offset: offsets.0[idx].to_array(),
+                        };
+                        match bond_edit.first {
+                            // Exactly the same displayed image twice → cancel.
+                            Some(p) if p == end => bond_edit.first = None,
+                            Some(p) => {
+                                bond_edit.pending = Some((p, end));
+                                bond_edit.first = None;
+                            }
+                            None => bond_edit.first = Some(end),
+                        }
+                    }
+                } else if hit >= 0 {
+                    let pos = picking.atom_positions[hit as usize];
+                    println!("Selected atom {}: ({:.4}, {:.4}, {:.4})", hit, pos.x, pos.y, pos.z);
                 }
             }
         }
@@ -197,6 +208,8 @@ pub fn hover_pick(
 
 pub fn highlight_atoms(
     picking: Res<PickingState>,
+    bond_edit: Res<crate::BondEdit>,
+    offsets: Res<crate::ImageOffsets>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     let sel_parent = if picking.selected >= 0 && (picking.selected as usize) < picking.parent_indices.len() {
@@ -205,6 +218,9 @@ pub fn highlight_atoms(
     let hov_parent = if picking.hovered >= 0 && (picking.hovered as usize) < picking.parent_indices.len() {
         Some(picking.parent_indices[picking.hovered as usize])
     } else { None };
+    // First endpoint of a pending bond — highlight exactly that displayed
+    // image green (not every symmetry-equivalent image of its parent).
+    let pend = bond_edit.first;
 
     for i in 0..picking.atom_material_handles.len() {
         let handle = &picking.atom_material_handles[i];
@@ -212,8 +228,15 @@ pub fn highlight_atoms(
         let my_parent = if i < picking.parent_indices.len() {
             Some(picking.parent_indices[i])
         } else { None };
+        let is_pending = pend.is_some_and(|p| {
+            i < picking.parent_indices.len()
+                && i < offsets.0.len()
+                && p.matches_image(picking.parent_indices[i], offsets.0[i])
+        });
 
-        if sel_parent.is_some() && my_parent == sel_parent {
+        if is_pending {
+            mat.emissive = LinearRgba::rgb(0.1, 0.9, 0.2);
+        } else if sel_parent.is_some() && my_parent == sel_parent {
             mat.emissive = LinearRgba::rgb(1.0, 0.5, 0.1);
         } else if hov_parent.is_some() && my_parent == hov_parent {
             mat.emissive = LinearRgba::rgb(0.3, 0.3, 0.3);

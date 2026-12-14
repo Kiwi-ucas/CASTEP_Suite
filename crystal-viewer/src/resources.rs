@@ -256,10 +256,3 @@ pub fn ionic_radius(element: &str) -> f32 {
         _ => atomic_radius(element),
     }
 }
-
-/// Detect bonds between atoms: true if distance < sum of covalent radii * factor
-pub fn has_bond(el1: &str, el2: &str, distance: f32, factor: f32) -> bool {
-    let r1 = covalent_radius(el1);
-    let r2 = covalent_radius(el2);
-    distance < (r1 + r2) * factor
-}

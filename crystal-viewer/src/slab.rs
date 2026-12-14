@@ -1198,7 +1198,10 @@ pub fn build_slab(data: &CrystalData, p: &SlabParams) -> Result<CrystalData, Str
         }),
         vacuum: None,
         supercell: None,
-    })
+        manual_bonds: Vec::new(),
+        manual_bond_offsets: Vec::new(),
+        removed_bonds: Vec::new(),
+})
 }
 
 /// Build a vacuum layer of `thickness_ang` Angstrom by extending the chosen
@@ -1302,7 +1305,10 @@ pub fn build_vacuum(data: &CrystalData, p: &VacuumParams) -> Result<CrystalData,
                 position: p.position,
             }),
             supercell: data.supercell,
-        });
+            manual_bonds: Vec::new(),
+            manual_bond_offsets: Vec::new(),
+            removed_bonds: Vec::new(),
+});
     }
     axes[idx] = axes[idx] + net_add * a_hat;
 
@@ -1345,7 +1351,10 @@ pub fn build_vacuum(data: &CrystalData, p: &VacuumParams) -> Result<CrystalData,
             position: p.position,
         }),
         supercell: data.supercell,
-    })
+        manual_bonds: Vec::new(),
+        manual_bond_offsets: Vec::new(),
+        removed_bonds: Vec::new(),
+})
 }
 
 /// Supercell expansion parameters: integer multipliers along a, b, c
@@ -1448,7 +1457,10 @@ pub fn build_supercell(data: &CrystalData, p: &SupercellParams) -> Result<Crysta
         slab: data.slab,
         vacuum: data.vacuum,
         supercell: Some([x, y, z]),
-    })
+        manual_bonds: Vec::new(),
+        manual_bond_offsets: Vec::new(),
+        removed_bonds: Vec::new(),
+})
 }
 
 /// In-plane supercell expansion for a zero-thickness slab cell (single
@@ -1506,7 +1518,10 @@ fn build_supercell_inplane_2d(
         slab: data.slab,
         vacuum: data.vacuum,
         supercell: Some([x, y, 1]),
-    })
+        manual_bonds: Vec::new(),
+        manual_bond_offsets: Vec::new(),
+        removed_bonds: Vec::new(),
+})
 }
 
 /// Is this structure in the in-plane (intermediate) state? The state
@@ -1557,7 +1572,10 @@ mod tests {
             slab: None,
             vacuum: None,
             supercell: None,
-        }
+            manual_bonds: Vec::new(),
+            manual_bond_offsets: Vec::new(),
+            removed_bonds: Vec::new(),
+}
     }
 
     fn fcc(a: f32) -> CrystalData {
@@ -1575,7 +1593,10 @@ mod tests {
             slab: None,
             vacuum: None,
             supercell: None,
-        }
+            manual_bonds: Vec::new(),
+            manual_bond_offsets: Vec::new(),
+            removed_bonds: Vec::new(),
+}
     }
 
     /// Single-layer (001) slab cut: T = 0 → one layer, c′ = 0 (zero-thickness cell).
@@ -2013,7 +2034,10 @@ mod tests {
             slab: None,
             vacuum: None,
             supercell: None,
-        };
+            manual_bonds: Vec::new(),
+            manual_bond_offsets: Vec::new(),
+            removed_bonds: Vec::new(),
+};
         let out = build_slab(&d, &SlabParams {
             h: 0, k: 0, l: 1,
             start_ang: 0.0,

@@ -25,7 +25,7 @@ fn main() {
     let json_path = args.get(1).map(|s| s.as_str()).unwrap_or("");
     // Build marker — lets the user verify they are running THIS binary
     // (mode 8: Export PLY / E key, Bevy-native render export).
-    eprintln!("[viewer] build v0.3.5+bevyrender (mode 8: Export PLY / Render with Bevy)");
+    eprintln!("[viewer] build v0.3.5+bevyrender (mode 8: Export PLY / Render with Bevy; mode 9: raw surface + Euler χ)");
 
     // Headless structure-build mode: apply slab / vacuum / supercell builders
     // to a structure JSON and write the result — no window, no GPU.
@@ -50,6 +50,7 @@ fn main() {
         .init_resource::<PanelRects>()
         .init_resource::<RenderSettings>()
         .init_resource::<SlabState>()
+        .init_resource::<BondEdit>()
         .add_systems(Startup, setup)
         .insert_resource(RotateState { angle_deg: 45.0 })
         .add_systems(Update, (ui_system, orbit_camera).chain())
@@ -57,7 +58,9 @@ fn main() {
         .add_systems(Update, (click_pick, hover_pick).chain().after(ui_system))
         .add_systems(Update, highlight_atoms.after(ui_system))
         .add_systems(Update, move_selected_atom.after(highlight_atoms))
-        .add_systems(Update, (add_atom_system, delete_atom_system))
+        .add_systems(Update, sync_bond_transforms.after(move_selected_atom))
+        .add_systems(Update, add_atom_system)
+        .add_systems(Update, delete_atom_system.after(ui_system).before(rebuild_structure_system))
         .add_systems(Update, (display_mode_system, sync_atom_radii).chain())
         .add_systems(Update, apply_atom_visibility.after(display_mode_system))
         .add_systems(Update, sync_axes_visibility.after(display_mode_system))
@@ -81,6 +84,7 @@ fn main() {
                 apply_vacuum_system,
                 apply_supercell_system,
                 apply_reset_system,
+                apply_bond_edit_system,
                 rebuild_structure_system,
             )
                 .chain()
@@ -205,7 +209,7 @@ fn save_modified_structure(crystal: &CrystalStore) {
     }
 }
 #[derive(Resource)] struct LatticeData { vecs: [Vec3; 3], inv: [Vec3; 3] }
-#[derive(Resource)] struct ImageOffsets(pub Vec<Vec3>);  // fractional offset for each expanded atom
+#[derive(Resource)] pub(crate) struct ImageOffsets(pub(crate) Vec<Vec3>);  // fractional offset for each expanded atom
 
 /// egui panel screen rects — used to block camera zoom/pick when mouse is over UI
 #[derive(Resource, Default)]
@@ -238,7 +242,10 @@ struct CachedSphere(Handle<Mesh>);
 #[derive(Component)] struct KeyLight;
 #[derive(Component)] struct FillLight;
 #[derive(Component)] struct AtomMarker;
-#[derive(Component)] struct BondMarker;
+/// Bond cylinder. `a`/`b` index the displayed atom images in
+/// `PickingState.atom_positions`; `base_len` is the cylinder mesh's built
+/// length, so `sync_bond_transforms` can stretch it when an atom moves.
+#[derive(Component)] struct BondMarker { a: usize, b: usize, base_len: f32 }
 #[derive(Component)] struct CellMarker;
 #[derive(Component)] struct DisplacementArrow;
 #[derive(Component)] struct SlabPreviewMarker;
@@ -424,7 +431,7 @@ fn step_to_clip(step: i32) -> f32 {
 struct PesSurface;
 
 #[derive(Clone, PartialEq)]
-pub enum VisMode { Isosurface, Volume, Slice, Sphere, Migration }
+pub enum VisMode { Isosurface, Volume, Slice, Sphere, Migration, MigrationRaw }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum IsoMaterial {
@@ -474,6 +481,11 @@ pub struct Pes3dState {
     pub vol_iso_ref: f32,   // volume render: band-pass window center (eV)
     pub vol_steps: u32,     // volume render: ray-march step count
     pub slice_axis: u8, pub slice_pos: f32,
+    /// Mode 9: topology (Euler characteristic + counts) of the last built RAW
+    /// migration surface. `None` until a raw surface has been built in this
+    /// session. Carried here (not in a separate resource) because `ui_system`
+    /// is already at Bevy 0.15's 16-system-parameter limit.
+    pub raw_topo: Option<crate::sphere_section::MeshTopology>,
 }
 #[derive(Resource)] pub struct CubeResource(pub CubeData);
 #[derive(Component)] struct IsoSurface;
@@ -488,6 +500,64 @@ pub struct DisplayMode {
     show_cell: bool,
     show_axes: bool,
     show_atoms: bool,  // hide/show all atoms (observe the PES surface alone)
+}
+
+/// One end of a hand-made bond: the parent atom plus the fractional image
+/// offset of the displayed periodic image the user actually clicked (the
+/// third value returned by `CrystalData::display_positions()`). Keeping the
+/// image identity is essential: in a periodic cell the same parent atom is
+/// drawn at many symmetry-equivalent images, and a bond must connect the two
+/// images that were clicked, not some other closest pair.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BondEnd {
+    pub parent: usize,
+    pub offset: [f32; 3],
+}
+
+impl BondEnd {
+    /// Does this endpoint refer to the displayed image `(parent, offset)`?
+    pub fn matches_image(&self, parent: usize, offset: Vec3) -> bool {
+        self.parent == parent
+            && (self.offset[0] - offset.x).abs() < 1e-4
+            && (self.offset[1] - offset.y).abs() < 1e-4
+            && (self.offset[2] - offset.z).abs() < 1e-4
+    }
+}
+
+/// Interactive bond editing: click two atoms in the 3D view to add a hand-made
+/// bond (Add mode) or remove one (Remove mode). The pair lists themselves live
+/// in `CrystalData` (`manual_bonds` / `manual_bond_offsets` / `removed_bonds`)
+/// so they persist in the auto-saved JSON. Only hand-made bonds are drawn at
+/// present; the automatic bond generator is disabled (the B key is reserved
+/// for a future neural-potential bond predictor).
+#[derive(Resource)]
+pub struct BondEdit {
+    /// 0 = off, 1 = add bond, 2 = remove bond.
+    pub mode: u8,
+    /// First clicked endpoint (parent + displayed-image offset; highlighted).
+    pub first: Option<BondEnd>,
+    /// A completed click pair waiting to be applied next frame.
+    pub pending: Option<(BondEnd, BondEnd)>,
+    /// UI request: drop every hand-made bond override.
+    pub clear_requested: bool,
+    /// Short status line shown in the panel.
+    pub status: String,
+}
+
+impl Default for BondEdit {
+    fn default() -> Self {
+        Self {
+            mode: 0,
+            first: None,
+            pending: None,
+            clear_requested: false,
+            status: String::new(),
+        }
+    }
+}
+
+impl BondEdit {
+    pub fn is_active(&self) -> bool { self.mode != 0 }
 }
 
 /// Saved initial camera state for R-key reset
@@ -819,6 +889,33 @@ fn add_atom_system(
     save_modified_structure(&crystal);
 }
 
+/// Keep bond cylinders attached to their atoms: `move_selected_atom` updates
+/// `picking.atom_positions` (and the sphere transforms) but never rebuilds the
+/// bond meshes, so this system re-derives each bond's mid point, direction and
+/// length from the current image positions every frame. Bounds-guarded because
+/// a delete can remove images one frame before its queued rebuild replaces the
+/// bond entities.
+fn sync_bond_transforms(
+    picking: Res<PickingState>,
+    mut bonds: Query<(&BondMarker, &mut Transform)>,
+) {
+    for (marker, mut tf) in bonds.iter_mut() {
+        if marker.a >= picking.atom_positions.len() || marker.b >= picking.atom_positions.len() {
+            continue;
+        }
+        let a = picking.atom_positions[marker.a];
+        let b = picking.atom_positions[marker.b];
+        let mid = (a + b) * 0.5;
+        let dir = (b - a).normalize_or_zero();
+        let len = a.distance(b);
+        tf.translation = mid;
+        tf.rotation = Quat::from_rotation_arc(Vec3::Y, dir);
+        if marker.base_len > 1e-6 {
+            tf.scale = Vec3::new(1.0, len / marker.base_len, 1.0);
+        }
+    }
+}
+
 fn sync_atom_radii(
     atom_info: Res<ui::AtomInfo>,
     picking: Res<PickingState>,
@@ -844,9 +941,8 @@ fn delete_atom_system(
     keys: Res<ButtonInput<KeyCode>>,
     mut picking: ResMut<PickingState>,
     mut crystal: ResMut<CrystalStore>,
-    mut offsets: ResMut<ImageOffsets>,
-    mut atom_info: ResMut<ui::AtomInfo>,
-    mut commands: Commands,
+    mut bond_edit: ResMut<BondEdit>,
+    mut slab_state: ResMut<SlabState>,
     mut contexts: EguiContexts,
 ) {
     if contexts.try_ctx_mut().is_some_and(|c| c.wants_keyboard_input()) { return; }
@@ -856,40 +952,18 @@ fn delete_atom_system(
     let parent = picking.parent_indices[i];
     if parent >= crystal.data.atoms.len() { return; }
 
-    // Collect entities and image-offset indices before mutation
-    let to_despawn: Vec<Entity> = (0..picking.parent_indices.len())
-        .filter(|&j| picking.parent_indices[j] == parent)
-        .map(|j| picking.atom_entities[j])
-        .collect();
-    let off_indices: Vec<usize> = (0..picking.parent_indices.len())
-        .filter(|&j| picking.parent_indices[j] == parent)
-        .collect();
-
-    // Despawn entities
-    for entity in &to_despawn {
-        commands.entity(*entity).despawn();
-    }
-
-    // Remove from ImageOffsets (descending)
-    let mut sorted = off_indices.clone();
-    sorted.sort_unstable_by(|a, b| b.cmp(a));
-    for j in &sorted {
-        offsets.0.remove(*j);
-    }
-
-    // Remove from PickingState (handles renumbering)
-    picking.remove_images(parent);
-
-    // Remove from canonical data
+    // Remove from canonical data. The atom list changes, so the bond overrides
+    // (indexed by parent atom) must be re-indexed as well.
     crystal.data.atoms.remove(parent);
-    if parent < atom_info.elements.len() {
-        atom_info.elements.remove(parent);
-        atom_info.labels.remove(parent);
-        atom_info.radii.remove(parent);
-    }
+    crystal.data.remap_bond_overrides_after_delete(parent);
+    // The full rebuild below refreshes atoms, bonds, picking state, offsets and
+    // AtomInfo from the new list — an atom-index-based edit in place would
+    // leave stale bond meshes and picking indices behind.
+    bond_edit.first = None;
+    bond_edit.pending = None;
+    slab_state.rebuild = true;
 
     picking.selected = -1;
-    picking.modified = true;
     crystal.data.modified = true;
     save_modified_structure(&crystal);
 }
@@ -1038,6 +1112,7 @@ fn refit_camera_to_cell(
 
 fn apply_slab_system(
     mut slab_state: ResMut<SlabState>,
+    mut bond_edit: ResMut<BondEdit>,
     mut crystal: ResMut<CrystalStore>,
     mut cam_state: ResMut<CameraState>,
     mut cam_init: ResMut<CameraInit>,
@@ -1076,6 +1151,7 @@ fn apply_slab_system(
     match slab::build_slab(&crystal.data, &params) {
         Ok(out) if out.atoms.len() <= MAX_SLAB_ATOMS => {
             slab_state.snapshot = Some(crystal.data.clone());
+            note_bond_overrides_dropped(&crystal.data, &mut bond_edit);
             crystal.data = out;
             slab_state.rebuild = true;
             slab_state.preview_slab = false;
@@ -1099,6 +1175,7 @@ fn apply_slab_system(
 /// Apply the requested vacuum layer (panel or CRYSTAL_VIEWER_AUTO_VACUUM).
 fn apply_vacuum_system(
     mut slab_state: ResMut<SlabState>,
+    mut bond_edit: ResMut<BondEdit>,
     mut crystal: ResMut<CrystalStore>,
     mut cam_state: ResMut<CameraState>,
     mut cam_init: ResMut<CameraInit>,
@@ -1120,6 +1197,7 @@ fn apply_vacuum_system(
     match slab::build_vacuum(&crystal.data, &params) {
         Ok(out) => {
             slab_state.snapshot = Some(crystal.data.clone());
+            note_bond_overrides_dropped(&crystal.data, &mut bond_edit);
             crystal.data = out;
             slab_state.rebuild = true;
             slab_state.preview_vacuum = false;
@@ -1142,6 +1220,7 @@ fn apply_vacuum_system(
 /// the live preview keeps every original cell's own edges.
 fn apply_supercell_system(
     mut slab_state: ResMut<SlabState>,
+    mut bond_edit: ResMut<BondEdit>,
     mut crystal: ResMut<CrystalStore>,
     mut cam_state: ResMut<CameraState>,
     mut cam_init: ResMut<CameraInit>,
@@ -1162,6 +1241,7 @@ fn apply_supercell_system(
     match slab::build_supercell(&crystal.data, &params) {
         Ok(out) if out.atoms.len() <= MAX_SLAB_ATOMS => {
             slab_state.snapshot = Some(crystal.data.clone());
+            note_bond_overrides_dropped(&crystal.data, &mut bond_edit);
             crystal.data = out;
             slab_state.rebuild = true;
             slab_state.preview_supercell = false;
@@ -1298,6 +1378,7 @@ fn supercell_preview_system(
 fn apply_reset_system(
     mut slab_state: ResMut<SlabState>,
     mut crystal: ResMut<CrystalStore>,
+    mut bond_edit: ResMut<BondEdit>,
     mut cam_state: ResMut<CameraState>,
     mut cam_init: ResMut<CameraInit>,
     mut ortho_scale: ResMut<OrthoScale>,
@@ -1314,6 +1395,17 @@ fn apply_reset_system(
     };
     crystal.data = snap;
     slab_state.rebuild = true;
+    // The snapshot is the complete pre-apply state, including the hand-made
+    // bond overrides that existed before the slab/vacuum/supercell apply (the
+    // apply itself drops them because the atom list was rewritten).
+    bond_edit.first = None;
+    bond_edit.pending = None;
+    let restored = crystal.data.manual_bonds.len() + crystal.data.removed_bonds.len();
+    bond_edit.status = if restored > 0 {
+        format!("structure reset — restored {} hand-made bond override(s)", restored)
+    } else {
+        "structure reset".to_string()
+    };
     slab_state.preview_slab = false;
     slab_state.preview_vacuum = false;
     slab_state.preview_supercell = false;
@@ -1337,6 +1429,7 @@ fn rebuild_structure_entities(
     offsets: &mut ImageOffsets,
     atom_info: &mut AtomInfo,
     lattice: &mut LatticeData,
+    show_bonds: bool,
 ) {
     for e in query.iter() {
         commands.entity(e).despawn();
@@ -1377,19 +1470,11 @@ fn rebuild_structure_entities(
         base_color: Color::srgba(0.65, 0.65, 0.65, 0.5),
         alpha_mode: AlphaMode::Blend, ..default()
     });
-    for i in 0..n {
-        for j in (i + 1)..n {
-            if parent_indices[i] == parent_indices[j] {
-                continue;
-            }
-            let pi = parent_indices[i];
-            let pj = parent_indices[j];
-            if resources::has_bond(&data.atoms[pi].element, &data.atoms[pj].element,
-                                  positions[i].distance(positions[j]), 1.2) {
-                spawn_bond(commands, meshes, &bond_mat, positions[i], positions[j], BondMarker);
-            }
-        }
-    }
+    // Keep the current bond visibility across rebuilds — otherwise adding a
+    // bond (or any slab/vacuum/supercell apply) would silently hide bonds.
+    let bond_vis = if show_bonds { Visibility::Inherited } else { Visibility::Hidden };
+    spawn_structure_bonds(commands, meshes, &bond_mat, data, &positions, &parent_indices,
+                          &image_offsets, bond_vis);
 
     let edge_mat = materials.add(StandardMaterial {
         base_color: Color::srgba(0.4, 0.4, 0.4, 0.35),
@@ -1434,6 +1519,7 @@ fn rebuild_structure_system(
     mut picking: ResMut<PickingState>,
     mut offsets: ResMut<ImageOffsets>,
     mut atom_info: ResMut<AtomInfo>,
+    display: Res<DisplayMode>,
 ) {
     if !slab_state.rebuild {
         return;
@@ -1443,7 +1529,92 @@ fn rebuild_structure_system(
         &mut commands, &mut meshes, &mut materials, &mut structure_query,
         &sphere, &crystal.data, &render_settings,
         &mut picking, &mut offsets, &mut atom_info, &mut lattice,
+        display.show_bonds,
     );
+}
+
+/// Apply a completed bond-edit click pair (from `click_pick`), or a UI clear
+/// request: update the structure's `manual_bonds` / `removed_bonds`, turn bond
+/// display on, rebuild the meshes and auto-save the JSON.
+fn apply_bond_edit_system(
+    mut bond_edit: ResMut<BondEdit>,
+    crystal: Option<ResMut<CrystalStore>>,
+    mut slab_state: ResMut<SlabState>,
+    mut display: ResMut<DisplayMode>,
+) {
+    let pending = bond_edit.pending.take();
+    let clear = std::mem::take(&mut bond_edit.clear_requested);
+    if pending.is_none() && !clear { return; }
+    let Some(mut crystal) = crystal else {
+        bond_edit.status = "no structure loaded".to_string();
+        return;
+    };
+
+    if clear {
+        clear_bond_overrides(&mut crystal.data, &mut bond_edit);
+    }
+    let data = &mut crystal.data;
+    if let Some((a, b)) = pending {
+        if a.parent >= data.atoms.len()
+            || b.parent >= data.atoms.len()
+            || bond_end_same_image(&a, &b)
+        {
+            bond_edit.status = "invalid atom pair".to_string();
+            return;
+        }
+        data.normalize_bond_offsets();
+        let k = bond_pair(a.parent, b.parent);
+        let pair_label = format!("{}#{} — {}#{}",
+            data.atoms[a.parent].element, a.parent,
+            data.atoms[b.parent].element, b.parent);
+        if bond_edit.mode == 2 {
+            // Remove: prefer the exact clicked image pair; otherwise fall back
+            // to a legacy parent-level entry for the same parent pair. Only
+            // when no hand-made bond exists is the pair recorded as a
+            // suppression for the future automatic bond generator.
+            let idx = find_manual_bond_exact(data, &a, &b)
+                .or_else(|| find_legacy_manual_bond(data, &a, &b));
+            if let Some(idx) = idx {
+                data.manual_bonds.remove(idx);
+                data.manual_bond_offsets.remove(idx);
+                bond_edit.status = format!("bond removed: {}", pair_label);
+            } else {
+                if !data.removed_bonds.iter().any(|p| bond_pair(p[0], p[1]) == k) {
+                    data.removed_bonds.push([a.parent, b.parent]);
+                }
+                bond_edit.status = format!(
+                    "no hand-made bond {}; pair suppressed for future auto bonds", pair_label);
+            }
+        } else {
+            // Add: drop any parent-level suppression. Keep the image identity
+            // of both clicked endpoints.
+            data.removed_bonds.retain(|p| bond_pair(p[0], p[1]) != k);
+            if find_manual_bond_exact(data, &a, &b).is_some() {
+                bond_edit.status = format!("bond already exists: {}", pair_label);
+            } else if let Some(idx) = find_legacy_manual_bond(data, &a, &b) {
+                // Upgrade a legacy parent-level entry to the clicked images so
+                // it does not keep floating at the old closest-pair position.
+                let stored = data.manual_bonds[idx];
+                let offs = if stored[0] == a.parent && stored[1] == b.parent {
+                    [a.offset, b.offset]
+                } else {
+                    [b.offset, a.offset]
+                };
+                data.manual_bond_offsets[idx] = Some(offs);
+                bond_edit.status = format!("bond added: {}", pair_label);
+            } else {
+                data.manual_bonds.push([a.parent, b.parent]);
+                data.manual_bond_offsets.push(Some([a.offset, b.offset]));
+                bond_edit.status = format!("bond added: {}", pair_label);
+            }
+        }
+    }
+    data.modified = true;
+    // Only hand-made bonds are drawn, so revealing bonds cannot flood the view
+    // with an automatically detected set.
+    display.show_bonds = true;
+    slab_state.rebuild = true;
+    save_modified_structure(&crystal);
 }
 
 /// Orient a box so its local x/y/z axes follow (ap, bp, n).
@@ -1744,7 +1915,7 @@ fn ply_export_key_system(
     }
     let mig_ok = pes3d_state
         .as_ref()
-        .map(|p| p.has_energies && p.vis_mode == VisMode::Migration)
+        .map(|p| p.has_energies && matches!(p.vis_mode, VisMode::Migration | VisMode::MigrationRaw))
         .unwrap_or(false);
     if !mig_ok {
         return;
@@ -1832,16 +2003,8 @@ fn setup(
         base_color: Color::srgba(0.65, 0.65, 0.65, 0.5),
         alpha_mode: AlphaMode::Blend, ..default()
     });
-    for i in 0..n { for j in (i+1)..n {
-        // Skip bonds between images of the same parent atom
-        if parent_indices[i] == parent_indices[j] { continue; }
-        let pi = parent_indices[i];
-        let pj = parent_indices[j];
-        if resources::has_bond(&data.atoms[pi].element, &data.atoms[pj].element,
-                                positions[i].distance(positions[j]), 1.2) {
-            spawn_bond(&mut commands, &mut meshes, &bond_mat, positions[i], positions[j], BondMarker);
-        }
-    }}
+    spawn_structure_bonds(&mut commands, &mut meshes, &bond_mat, &data, &positions, &parent_indices,
+                          &image_offsets, Visibility::Inherited);
 
     // Cell edges
     let edge_mat = materials.add(StandardMaterial {
@@ -1877,7 +2040,10 @@ fn setup(
         .collect();
     let radii: Vec<f32> = elements.iter().map(|el| resources::covalent_radius(el)).collect();
     commands.insert_resource(AtomInfo::new(elements, labels, radii));
-    commands.insert_resource(DisplayMode { mode: 1, show_bonds: false, show_cell: true, show_axes: false, show_atoms: true });
+    // Only hand-made bonds exist now, so they are visible from the start (a
+    // loaded JSON with manual_bonds shows them immediately; mode 2 still hides
+    // bonds automatically). There is no keyboard bond toggle any more.
+    commands.insert_resource(DisplayMode { mode: 1, show_bonds: true, show_cell: true, show_axes: false, show_atoms: true });
 
     // Crystal metadata for UI (strip .json extension from filename)
     let fname = if crystal_path.0.is_empty() {
@@ -2083,12 +2249,13 @@ fn setup(
             // sits in the dense energy band by default.
             vol_iso_ref: iso_value_vol,
             slice_axis: 2, slice_pos: 0.5,
+            raw_topo: None,
         });
         } // end else (3D path)
     }
 
     if cube_opt.is_some() {
-        println!("PES 3D mode: {} atoms. 4:iso 5:volume 6:slice 7:sphere 8:migration S:toggle -/+:iso [ ]:clip", n);
+        println!("PES 3D mode: {} atoms. 4:iso 5:volume 6:slice 7:sphere 8:migration 9:migration-raw S:toggle -/+:iso [ ]:clip E:export", n);
     } else if pes_from_cube.is_some() {
         println!("PES 2D mode: {} atoms. Right-drag: rotate | Scroll: zoom | S: surface toggle.", n);
     } else {
@@ -2272,16 +2439,188 @@ fn spawn_cell_axes(
 
 fn spawn_bond(
     commands: &mut Commands, meshes: &mut ResMut<Assets<Mesh>>,
-    material: &Handle<StandardMaterial>, a: Vec3, b: Vec3, marker: BondMarker,
+    material: &Handle<StandardMaterial>, a: Vec3, b: Vec3, a_idx: usize, b_idx: usize,
+    vis: Visibility,
 ) {
     let mid = (a + b) * 0.5; let dir = (b - a).normalize_or_zero(); let len = a.distance(b);
     commands.spawn((
         Mesh3d(meshes.add(Cylinder::new(0.08, len))),
         MeshMaterial3d(material.clone()),
         Transform::from_translation(mid).with_rotation(Quat::from_rotation_arc(Vec3::Y, dir)),
-        marker,
-        Visibility::Hidden,  // hidden by default, press B to show
+        BondMarker { a: a_idx, b: b_idx, base_len: len },
+        vis,
     ));
+}
+
+/// Canonical (low, high) key for an unordered parent-atom pair.
+pub fn bond_pair(a: usize, b: usize) -> (usize, usize) {
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+/// Fractional image offsets are separated by whole lattice translations / face
+/// flips; this tolerance only absorbs f32 and JSON round-trip noise.
+const OFFSET_EPS: f32 = 1e-3;
+
+fn offsets_close(a: &[f32; 3], b: &[f32; 3]) -> bool {
+    (0..3).all(|k| (a[k] - b[k]).abs() < OFFSET_EPS)
+}
+
+fn vector_matches_offset(v: Vec3, o: &[f32; 3]) -> bool {
+    (v.x - o[0]).abs() < OFFSET_EPS
+        && (v.y - o[1]).abs() < OFFSET_EPS
+        && (v.z - o[2]).abs() < OFFSET_EPS
+}
+
+/// Same parent AND the same displayed image?
+pub(crate) fn bond_end_same_image(a: &BondEnd, b: &BondEnd) -> bool {
+    a.parent == b.parent && offsets_close(&a.offset, &b.offset)
+}
+
+/// Find a hand-made bond whose two endpoints are EXACTLY the clicked images
+/// (either stored orientation). Legacy entries (no offsets) never match here.
+fn find_manual_bond_exact(data: &CrystalData, ea: &BondEnd, eb: &BondEnd) -> Option<usize> {
+    for (i, p) in data.manual_bonds.iter().enumerate() {
+        let offs: &[[f32; 3]; 2] = match data.manual_bond_offsets.get(i) {
+            Some(Some(o)) => o,
+            _ => continue,
+        };
+        let (oa, ob) = (&offs[0], &offs[1]);
+        let direct = ea.parent == p[0] && eb.parent == p[1]
+            && offsets_close(&ea.offset, oa) && offsets_close(&eb.offset, ob);
+        let swapped = ea.parent == p[1] && eb.parent == p[0]
+            && offsets_close(&ea.offset, ob) && offsets_close(&eb.offset, oa);
+        if direct || swapped { return Some(i); }
+    }
+    None
+}
+
+/// Find a legacy parent-level hand-made bond (no image offsets) for the same
+/// parent pair.
+fn find_legacy_manual_bond(data: &CrystalData, ea: &BondEnd, eb: &BondEnd) -> Option<usize> {
+    let k = bond_pair(ea.parent, eb.parent);
+    for (i, p) in data.manual_bonds.iter().enumerate() {
+        if bond_pair(p[0], p[1]) != k { continue; }
+        let has_offsets = match data.manual_bond_offsets.get(i) {
+            Some(Some(_)) => true,
+            _ => false,
+        };
+        if !has_offsets { return Some(i); }
+    }
+    None
+}
+
+/// Drop every hand-made/suppressed pair (the UI "clear" button) and reset the
+/// transient endpoint state.
+pub(crate) fn clear_bond_overrides(data: &mut CrystalData, bond_edit: &mut BondEdit) {
+    let n = data.manual_bonds.len() + data.removed_bonds.len();
+    data.manual_bonds.clear();
+    data.manual_bond_offsets.clear();
+    data.removed_bonds.clear();
+    bond_edit.first = None;
+    bond_edit.pending = None;
+    bond_edit.status = format!("cleared {} hand-made bond pair(s)", n);
+}
+
+/// Hand-made bonds are indexed by PARENT atom index. A slab / vacuum /
+/// supercell apply rewrites the atom list, so old indices would silently point
+/// at different atoms — the builder returns a structure with empty override
+/// lists. Count what the current structure is about to lose, clear the
+/// transient click state, and report it. The snapshot keeps the pre-apply
+/// structure (including its overrides), so Reset restores them.
+pub(crate) fn note_bond_overrides_dropped(old: &CrystalData, bond_edit: &mut BondEdit) {
+    let n = old.manual_bonds.len() + old.removed_bonds.len();
+    bond_edit.first = None;
+    bond_edit.pending = None;
+    if n > 0 {
+        bond_edit.status = format!(
+            "hand-made bonds dropped ({n} pair(s); atom list changed — Reset restores them)");
+    }
+}
+
+/// Decide which image pairs get a bond cylinder. Pure function of the
+/// structure + display positions, so the rule is unit-testable without a Bevy
+/// world.
+///
+/// Only hand-made bonds (`manual_bonds`) are drawn at present: the automatic
+/// generator is disabled (the B key is reserved for a future neural-potential
+/// bond predictor, which will add its pairs here and still respect
+/// `removed_bonds`).
+///
+/// * An image-resolved entry (`manual_bond_offsets[i] == Some(...)`) is drawn
+///   between EXACTLY the displayed images the user clicked: the endpoint is
+///   located by parent atom + fractional image offset. The bond therefore sits
+///   between the two clicked spheres even when other images of the same parents
+///   are equally close.
+/// * A legacy entry (`None` / missing) keeps the old fallback: the closest
+///   displayed image pair of the two parents. Because that search only sees the
+///   CURRENTLY DISPLAYED images, it may pick a farther image in slab/vacuum
+///   structures (legacy limitation only).
+///
+/// Output is deduplicated by displayed-image pair; same-parent pairs are valid
+/// when they refer to two different images.
+pub(crate) fn bond_pairs(
+    data: &CrystalData, positions: &[Vec3], parent_indices: &[usize],
+    image_offsets: &[Vec3],
+) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    if data.manual_bonds.is_empty() { return out; }
+
+    // parent atom -> image indices, so each forced pair costs |images|² not n²
+    let mut images_of: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
+    for (i, &p) in parent_indices.iter().enumerate() {
+        if i >= positions.len() { break; }
+        images_of.entry(p).or_default().push(i);
+    }
+    let mut seen: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+    let find_image = |images: &[usize], off: &[f32; 3]| -> Option<usize> {
+        images.iter().copied().find(|&i| {
+            i < image_offsets.len() && vector_matches_offset(image_offsets[i], off)
+        })
+    };
+    for (bi, p) in data.manual_bonds.iter().enumerate() {
+        let (a, b) = (p[0], p[1]);
+        if a >= data.atoms.len() || b >= data.atoms.len() { continue; }
+        let (Some(ia), Some(ib)) = (images_of.get(&a), images_of.get(&b)) else { continue };
+
+        let explicit = match data.manual_bond_offsets.get(bi) {
+            Some(Some(o)) => Some(o),
+            _ => None,
+        };
+        if let Some([oa, ob]) = explicit {
+            if offsets_close(oa, ob) { continue; }   // both ends are the same image
+            let (Some(i), Some(j)) = (find_image(ia, oa), find_image(ib, ob)) else { continue };
+            if i == j { continue; }
+            let key = bond_pair(i, j);
+            if seen.insert(key) { out.push((i, j)); }
+        } else {
+            if a == b { continue; }   // legacy entry cannot identify two images
+            let mut best: Option<(f32, usize, usize)> = None;
+            for &i in ia {
+                for &j in ib {
+                    if i == j { continue; }
+                    let d = positions[i].distance(positions[j]);
+                    if best.map_or(true, |(bd, _, _)| d < bd) { best = Some((d, i, j)); }
+                }
+            }
+            if let Some((_, i, j)) = best {
+                let key = bond_pair(i, j);
+                if seen.insert(key) { out.push((i, j)); }
+            }
+        }
+    }
+    out
+}
+
+fn spawn_structure_bonds(
+    commands: &mut Commands, meshes: &mut ResMut<Assets<Mesh>>,
+    bond_mat: &Handle<StandardMaterial>,
+    data: &CrystalData, positions: &[Vec3], parent_indices: &[usize],
+    image_offsets: &[Vec3],
+    vis: Visibility,
+) {
+    for (i, j) in bond_pairs(data, positions, parent_indices, image_offsets) {
+        spawn_bond(commands, meshes, bond_mat, positions[i], positions[j], i, j, vis);
+    }
 }
 
 fn display_mode_system(
@@ -2294,8 +2633,21 @@ fn display_mode_system(
     cells: Query<Entity, With<CellMarker>>,
     mut commands: Commands,
     mut contexts: EguiContexts,
+    mut bond_edit: ResMut<BondEdit>,
 ) {
     if contexts.try_ctx_mut().is_some_and(|c| c.wants_keyboard_input()) { return; }
+    // L cycles the bond-edit mode: off → add → remove → off. (Not N — that is
+    // the "move atom down" key of the HKUMIN movement set.)
+    if keys.just_pressed(KeyCode::KeyL) {
+        bond_edit.mode = match bond_edit.mode { 0 => 1, 1 => 2, _ => 0 };
+        bond_edit.first = None;
+        bond_edit.pending = None;
+        bond_edit.status = match bond_edit.mode {
+            1 => "bond edit: click two atoms to BOND them".to_string(),
+            2 => "bond edit: click two atoms to UNBOND them".to_string(),
+            _ => "bond edit off".to_string(),
+        };
+    }
     let update_scales = |mode: &mut u8| -> bool {
         let changed = matches!(
             (keys.just_pressed(KeyCode::Digit1), keys.just_pressed(KeyCode::Digit2), keys.just_pressed(KeyCode::Digit3)),
@@ -2330,11 +2682,6 @@ fn display_mode_system(
         }
         // Show/hide bonds per mode
         display.show_bonds = display.mode != 2;
-        let vis = if display.show_bonds { Visibility::Visible } else { Visibility::Hidden };
-        for e in bonds.iter() { commands.entity(e).insert(vis); }
-    }
-    if keys.just_pressed(KeyCode::KeyB) {
-        display.show_bonds = !display.show_bonds;
         let vis = if display.show_bonds { Visibility::Visible } else { Visibility::Hidden };
         for e in bonds.iter() { commands.entity(e).insert(vis); }
     }
@@ -2381,6 +2728,9 @@ fn default_cu_fcc() -> CrystalData {
         slab: None,
         vacuum: None,
         supercell: None,
+        manual_bonds: Vec::new(),
+        manual_bond_offsets: Vec::new(),
+        removed_bonds: Vec::new(),
     }
 }
 
@@ -2409,6 +2759,9 @@ fn crystal_data_from_pes_cube(cube: &CubeData, mobile_idx: usize) -> CrystalData
         slab: None,
         vacuum: None,
         supercell: None,
+        manual_bonds: Vec::new(),
+        manual_bond_offsets: Vec::new(),
+        removed_bonds: Vec::new(),
     }
 }
 
@@ -2428,6 +2781,9 @@ fn crystal_data_from_cube(cube: &CubeData) -> CrystalData {
         slab: None,
         vacuum: None,
         supercell: None,
+        manual_bonds: Vec::new(),
+        manual_bond_offsets: Vec::new(),
+        removed_bonds: Vec::new(),
     }
 }
 
@@ -2470,7 +2826,7 @@ fn toggle_surface_combined(
             for mut v in vis_q.p3().iter_mut() { *v = vis; }
         } else if ps.vis_mode == VisMode::Slice {
             for mut v in vis_q.p2().iter_mut() { *v = vis; }
-        } else if matches!(ps.vis_mode, VisMode::Sphere | VisMode::Migration) {
+        } else if matches!(ps.vis_mode, VisMode::Sphere | VisMode::Migration | VisMode::MigrationRaw) {
             for mut v in vis_q.p4().iter_mut() { *v = vis; }
         }
         return;
@@ -2565,7 +2921,8 @@ fn update_pes_surface(
 }
 
 /// Switch 3D PES visualization mode (4=isosurface, 5=volume, 6=slice,
-/// 7=fixed-radius sphere, 8=radial-stationary migration surface).
+/// 7=fixed-radius sphere, 8=radial-stationary migration surface,
+/// 9=raw migration surface (unfilled, for Euler-characteristic measurement)).
 fn toggle_pes3d_mode(
     keys: Res<ButtonInput<KeyCode>>,
     mut pes3d_state: Option<ResMut<Pes3dState>>,
@@ -2590,6 +2947,8 @@ fn toggle_pes3d_mode(
         Some(VisMode::Sphere)
     } else if keys.just_pressed(KeyCode::Digit8) {
         Some(VisMode::Migration)
+    } else if keys.just_pressed(KeyCode::Digit9) {
+        Some(VisMode::MigrationRaw)
     } else { None };
 
     if let Some(mode) = new_mode {
@@ -2600,7 +2959,7 @@ fn toggle_pes3d_mode(
         for mut v in vis_q.p1().iter_mut() { *v = if ps.vis_mode == VisMode::Volume { vis_on } else { Visibility::Hidden }; }
         for mut v in vis_q.p2().iter_mut() { *v = if ps.vis_mode == VisMode::Slice { vis_on } else { Visibility::Hidden }; }
         for mut v in vis_q.p3().iter_mut() {
-            *v = if matches!(ps.vis_mode, VisMode::Sphere | VisMode::Migration) { vis_on } else { Visibility::Hidden };
+            *v = if matches!(ps.vis_mode, VisMode::Sphere | VisMode::Migration | VisMode::MigrationRaw) { vis_on } else { Visibility::Hidden };
         }
     }
 }
@@ -2773,11 +3132,12 @@ struct SurfaceBuildCache {
     material: IsoMaterial,
 }
 
-/// Rebuild the shared mode-7 (sphere) / mode-8 (migration) surface mesh when
+/// Rebuild the shared mode-7 (sphere) / mode-8 (migration) / mode-9
+/// (raw migration: ①/② filled, ③ kept red) surface mesh when
 /// its parameters — or the active mode — actually change. Modes 4/5/6 use
 /// their own entities and are toggled by visibility only.
 fn update_surface_mesh(
-    pes3d_state: Option<Res<Pes3dState>>,
+    pes3d_state: Option<ResMut<Pes3dState>>,
     cube: Option<Res<CubeResource>>,
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -2785,11 +3145,11 @@ fn update_surface_mesh(
     surf_q: Query<Entity, With<SphereSurface>>,
     mut cache: Local<SurfaceBuildCache>,
 ) {
-    let ps = match pes3d_state.as_ref() { Some(ps) => ps, None => return };
+    let mut ps = match pes3d_state { Some(ps) => ps, None => return };
     let cube = match cube.as_ref() { Some(c) => c, None => return };
     let lattice = cube.0.to_lattice();
 
-    let centers: Vec<Vec3> = if ps.vis_mode == VisMode::Migration {
+    let centers: Vec<Vec3> = if matches!(ps.vis_mode, VisMode::Migration | VisMode::MigrationRaw) {
         sphere_section::detect_cage_centers(&cube.0)
     } else { Vec::new() };
 
@@ -2824,6 +3184,19 @@ fn update_surface_mesh(
             color_min: ps.color_min, color_max: ps.color_max,
             material: ps.iso_material,
         },
+        VisMode::MigrationRaw => SurfaceBuildCache {
+            // Same parameter space as Migration (mode 8), but built_mode is
+            // MigrationRaw so a 8↔9 switch forces a rebuild (the fill
+            // policy + opt gating differ even with identical parameters).
+            built_mode: Some(VisMode::MigrationRaw),
+            center_frac: [0.0; 3],
+            radius: 0.0,
+            e_cap: ps.mig_e_cap,
+            show_shell: ps.mig_show_shell,
+            centers: centers.iter().map(|c| c.to_array()).collect(),
+            color_min: ps.color_min, color_max: ps.color_max,
+            material: ps.iso_material,
+        },
         _ => return,   // modes 4/5/6 have their own entities
     };
 
@@ -2831,6 +3204,9 @@ fn update_surface_mesh(
 
     for e in surf_q.iter() { commands.entity(e).despawn(); }
 
+    // Clear any stale raw-topology readout before rebuilding the mesh: only
+    // the raw (mode 9) arm re-populates it.
+    ps.raw_topo = None;
     let mesh = match ps.vis_mode {
         VisMode::Sphere => sphere_section::sphere_section_mesh(
             &cube.0.field, cube.0.nx, &lattice,
@@ -2841,6 +3217,16 @@ fn update_surface_mesh(
             &centers, ps.mig_e_cap, ps.mig_show_shell,
             ps.color_min, ps.color_max, ps.iso_material) {
             Some(m) => m, None => return,
+        },
+        VisMode::MigrationRaw => match sphere_section::migration_surface_mesh_raw(
+            &cube.0.field, cube.0.nx, &lattice,
+            &centers, ps.mig_e_cap, ps.mig_show_shell,
+            ps.color_min, ps.color_max, ps.iso_material) {
+            Some((m, topo)) => {
+                ps.raw_topo = Some(topo);
+                m
+            }
+            None => return,
         },
         _ => return,
     };
@@ -2859,7 +3245,7 @@ fn update_surface_mesh(
 
 /// Write positions + per-vertex RGBA colors + triangle indices as an ASCII
 /// PLY (Blender imports the vertex colors as a "Col" attribute). Called
-/// directly from the mode-8 "Export PLY" button / E key.
+/// directly from the mode-8 / mode-9 "Export PLY" button / E key.
 pub(crate) fn write_mesh_ply(mesh: &Mesh, path: &str) -> Result<(usize, usize), String> {
     use std::io::Write;
     let positions = match mesh.attribute(Mesh::ATTRIBUTE_POSITION) {

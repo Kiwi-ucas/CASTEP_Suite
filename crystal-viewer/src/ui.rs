@@ -40,11 +40,19 @@ impl AtomInfo {
     }
 }
 
+/// Bond-edit state + crystal meta, bundled into a single system parameter so
+/// `ui_system` stays within Bevy 0.15's 16-parameter limit for fn systems.
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct BondUi<'w> {
+    pub bond_edit: ResMut<'w, crate::BondEdit>,
+    pub meta: Option<Res<'w, CrystalMeta>>,
+}
+
 pub fn ui_system(
     mut contexts: EguiContexts,
     mut picking: ResMut<PickingState>,
     mut atom_info: ResMut<AtomInfo>,
-    meta: Option<Res<CrystalMeta>>,
+    mut bonds: BondUi,
     mut move_state: ResMut<MoveState>,
     mut add_state: ResMut<AddAtomState>,
     crystal: Option<Res<CrystalStore>>,
@@ -87,7 +95,12 @@ pub fn ui_system(
                         p, el, img_count)
                 ).strong());
             } else {
-                let mut base = "\u{1f5b0} Right-drag: rotate | Scroll: zoom | Click: select | 1/2/3: mode | P: proj | A: axes | B: bonds | C: cell | R: reset".to_string();
+                let mut base = "\u{1f5b0} Right-drag: rotate | Scroll: zoom | Click: select | 1/2/3: mode | P: proj | A: axes | C: cell | L: bond edit | R: reset".to_string();
+                if bonds.bond_edit.is_active() {
+                    let m = if bonds.bond_edit.mode == 1 { "ADD" } else { "REMOVE" };
+                    base.push_str(&format!(
+                        "   \u{2503} BOND EDIT [{}]: click two atoms (L cycle / empty space cancels)", m));
+                }
                 if let Some(ref pes) = pes_state {
                     if pes.has_energies {
                         base.push_str(" | +/-: color range");
@@ -114,6 +127,51 @@ pub fn ui_system(
                     display.show_atoms = !display.show_atoms;
                 }
             });
+            // ── Bond edit: click two atoms in the 3D view (L cycles the mode) ──
+            ui.horizontal(|ui| {
+                ui.label("Bond:");
+                let be = &mut bonds.bond_edit;
+                if ui.selectable_label(be.mode == 1, "\u{271a} Add").clicked() {
+                    be.mode = if be.mode == 1 { 0 } else { 1 };
+                    be.first = None;
+                    be.pending = None;
+                }
+                if ui.selectable_label(be.mode == 2, "\u{2716} Remove").clicked() {
+                    be.mode = if be.mode == 2 { 0 } else { 2 };
+                    be.first = None;
+                    be.pending = None;
+                }
+                if be.is_active() {
+                    ui.label(egui::RichText::new("(L)").small());
+                }
+            });
+            {
+                let be = &mut bonds.bond_edit;
+                if be.is_active() {
+                    let hint = match be.first {
+                        Some(p) => format!("1st: {} #{} \u{2192} click 2nd atom",
+                            atom_info.elements.get(p.parent).map(|s| s.as_str()).unwrap_or("?"), p.parent),
+                        None => "click atom 1 of 2".to_string(),
+                    };
+                    ui.label(egui::RichText::new(hint)
+                        .color(egui::Color32::from_rgb(120, 230, 140)));
+                }
+                if !be.status.is_empty() {
+                    ui.label(egui::RichText::new(&be.status).small().weak());
+                }
+                if let Some(c) = crystal.as_ref() {
+                    let (nm, nr) = (c.data.manual_bonds.len(), c.data.removed_bonds.len());
+                    if nm + nr > 0 {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(
+                                format!("hand-made: +{} / \u{2212}{}", nm, nr)).small());
+                            if ui.small_button("clear").clicked() {
+                                be.clear_requested = true;
+                            }
+                        });
+                    }
+                }
+            }
             ui.separator();
             egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
                 for i in 0..count {
@@ -163,8 +221,48 @@ pub fn ui_system(
     let right_resp = egui::SidePanel::right("info_panel")
         .resizable(false).default_width(220.0)
         .show(ctx, |ui| {
+            // ── Pinned bottom action strip (always visible, never scrolled) ──
+            egui::TopBottomPanel::bottom("right_actions").show_inside(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Move Step");
+                    ui.add(egui::DragValue::new(&mut move_state.step)
+                        .speed(0.05)
+                        .suffix(" \u{c5}"));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Rotation Angle");
+                    ui.add(egui::DragValue::new(&mut rotate_state.angle_deg)
+                        .suffix("\u{b0}"));
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Render").clicked() {
+                        render_settings.show_dialog = true;
+                    }
+                    // Export PLY lives next to Render (mode 8 / raw mode 9 with a cube only)
+                    let mig_ok = pes3d_state.as_ref()
+                        .map(|p| p.has_energies && matches!(p.vis_mode, VisMode::Migration | VisMode::MigrationRaw))
+                        .unwrap_or(false);
+                    if mig_ok && cube.is_some() {
+                        if ui.button("Export PLY").clicked() || render_settings.request_ply {
+                            if let Some(ps) = pes3d_state.as_ref() {
+                                export_migration_ply(&cube, ps);
+                            }
+                            render_settings.request_ply = false;
+                        }
+                    }
+                    if render_settings.rendering.load(std::sync::atomic::Ordering::Relaxed) {
+                        ui.label(egui::RichText::new("Rendering…")
+                            .color(egui::Color32::LIGHT_BLUE));
+                    }
+                });
+            });
+            // ── Scrollable content (scrollbar always visible so the rest is discoverable) ──
+            egui::ScrollArea::vertical()
+                .auto_shrink([false; 2])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                .show(ui, |ui| {
             // Crystal info header
-            if let Some(m) = meta.as_ref() {
+            if let Some(m) = bonds.meta.as_ref() {
                 ui.heading(&m.filename);
                 ui.separator();
                 ui.label("Cell Parameters:");
@@ -444,6 +542,7 @@ pub fn ui_system(
                         VisMode::Slice => format!("Slice (6) axis={} pos={:.2}", ps.slice_axis, ps.slice_pos),
                         VisMode::Sphere => format!("Sphere (7) R={:.2} Å", ps.sphere_radius),
                         VisMode::Migration => format!("Migration (8) cap={:.2} eV", ps.mig_e_cap),
+                        VisMode::MigrationRaw => format!("Migration-raw (9) cap={:.2} eV (①② filled, ③ kept, boundary crimson)", ps.mig_e_cap),
                     };
                     ui.label(format!("Mode: {}", mode_str));
                 } else {
@@ -454,8 +553,19 @@ pub fn ui_system(
             // ── Isosurface controls (only when in isosurface mode) ──
             if let Some(ref mut ps) = pes3d_state {
                 if ps.has_energies && ps.vis_mode == VisMode::Isosurface {
+                    {
+                        let em = ps.e_min;
+                        let emax = ps.e_max;
+                        ui.horizontal(|ui| {
+                            ui.label("Iso value");
+                            ui.add(egui::DragValue::new(&mut ps.iso_value)
+                                .speed(0.05)
+                                .range(em..=emax)
+                                .suffix(" eV"));
+                        });
+                    }
                     ui.horizontal(|ui| {
-                        ui.label("Isosurface step");
+                        ui.label("Step (± keys)");
                         ui.add(egui::DragValue::new(&mut ps.iso_step)
                             .speed(0.1)
                             .range(0.01..=1000.0)
@@ -533,12 +643,17 @@ pub fn ui_system(
                 }
             }
 
-            // ── Migration surface controls (mode 8) ──
+            // ── Migration surface controls (mode 8 / raw mode 9) ──
             if let Some(ref mut ps) = pes3d_state {
-                if ps.has_energies && ps.vis_mode == VisMode::Migration {
+                if ps.has_energies && matches!(ps.vis_mode, VisMode::Migration | VisMode::MigrationRaw) {
+                    let is_raw = ps.vis_mode == VisMode::MigrationRaw;
                     ui.separator();
-                    ui.label(egui::RichText::new("Migration Surface").strong());
-                    ui.label("Cage shells = 1st radial min, welded across window bulges");
+                    ui.label(egui::RichText::new(if is_raw { "Raw Migration Surface (①② filled, ③ kept, boundary crimson)" } else { "Migration Surface" }).strong());
+                    ui.label(if is_raw {
+                        "opt 1/2/3 off; selective fill: ① NaN gaps & ② above-cap wells filled, ③ true openings kept and marked crimson — χ is the unadorned Euler characteristic"
+                    } else {
+                        "Cage shells = 1st radial min, welded across window bulges"
+                    });
                     let e_max = ps.e_max.max(1.0);
                     ui.horizontal(|ui| {
                         ui.label("E cap");
@@ -559,6 +674,28 @@ pub fn ui_system(
                     if let Some(ref cube) = cube {
                         let n = crate::sphere_section::detect_cage_centers(&cube.0).len();
                         ui.label(format!("Cage centers (auto): {}", n));
+                    }
+                    // Mode 9: Euler characteristic of the unadorned surface
+                    if is_raw {
+                        let topo = ps.raw_topo;
+                        match topo {
+                            Some(t) => {
+                                ui.label(egui::RichText::new(format!(
+                                    "Euler χ = {}   (V={} E={} F={})",
+                                    t.chi, t.n_vertices, t.n_edges, t.n_faces)).strong());
+                                ui.label(format!(
+                                    "Boundary: {} loop(s), {} edge(s)",
+                                    t.n_boundary_components, t.n_boundary_edges));
+                                let two = 2 - t.n_boundary_components as i32 - t.chi;
+                                if two >= 0 && two % 2 == 0 {
+                                    ui.label(format!(
+                                        "If orientable: genus g = {}", two / 2));
+                                } else {
+                                    ui.label("χ not consistent with an orientable surface (g formula N/A)");
+                                }
+                            }
+                            None => { ui.label("χ: surface building…"); }
+                        }
                     }
                 }
             }
@@ -677,41 +814,7 @@ pub fn ui_system(
                 }
             }
 
-            ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Move Step");
-                    ui.add(egui::DragValue::new(&mut move_state.step)
-                        .speed(0.05)
-                        .suffix(" \u{c5}"));
                 });
-                ui.horizontal(|ui| {
-                    ui.label("Rotation Angle");
-                    ui.add(egui::DragValue::new(&mut rotate_state.angle_deg)
-                        .suffix("\u{b0}"));
-                });
-                ui.horizontal(|ui| {
-                    if ui.button("Render").clicked() {
-                        render_settings.show_dialog = true;
-                    }
-                    // Export PLY lives next to Render (mode 8 with a cube only)
-                    let mig_ok = pes3d_state.as_ref()
-                        .map(|p| p.has_energies && p.vis_mode == VisMode::Migration)
-                        .unwrap_or(false);
-                    if mig_ok && cube.is_some() {
-                        if ui.button("Export PLY").clicked() || render_settings.request_ply {
-                            if let Some(ps) = pes3d_state.as_ref() {
-                                export_migration_ply(&cube, ps);
-                            }
-                            render_settings.request_ply = false;
-                        }
-                    }
-                    if render_settings.rendering.load(std::sync::atomic::Ordering::Relaxed) {
-                        ui.label(egui::RichText::new("Rendering…")
-                            .color(egui::Color32::LIGHT_BLUE));
-                    }
-                });
-                ui.separator();
-            });
         });
     panel_rects.right = Some(right_resp.response.rect);
 
@@ -1070,19 +1173,33 @@ pub fn ui_system(
     }
 }
 
-/// Export the mode-8 migration surface as `migration_surface.ply` (same
-/// rebuild the viewer renders, so the export matches the screen).
+/// Export the migration surface (mode 8) or the raw migration surface
+/// (mode 9: ①/② filled, ③ openings kept with red boundary loops) as
+/// `migration_surface.ply` (same rebuild the viewer renders, so the
+/// export matches the screen).
 fn export_migration_ply(cube: &Option<Res<crate::CubeResource>>, ps: &crate::Pes3dState) {
+    let raw = ps.vis_mode == crate::VisMode::MigrationRaw;
     let result = match cube.as_ref() {
         Some(cube) => {
             let lattice = cube.0.to_lattice();
             let centers = crate::sphere_section::detect_cage_centers(&cube.0);
-            match crate::sphere_section::migration_surface_mesh(
-                &cube.0.field, cube.0.nx, &lattice, &centers,
-                ps.mig_e_cap, ps.mig_show_shell,
-                ps.color_min, ps.color_max, ps.iso_material)
-            {
-                Some(mesh) => crate::write_mesh_ply(&mesh, "migration_surface.ply"),
+            let mesh = if raw {
+                match crate::sphere_section::migration_surface_mesh_raw(
+                    &cube.0.field, cube.0.nx, &lattice, &centers,
+                    ps.mig_e_cap, ps.mig_show_shell,
+                    ps.color_min, ps.color_max, ps.iso_material)
+                {
+                    Some((m, _topo)) => Some(m),
+                    None => None,
+                }
+            } else {
+                crate::sphere_section::migration_surface_mesh(
+                    &cube.0.field, cube.0.nx, &lattice, &centers,
+                    ps.mig_e_cap, ps.mig_show_shell,
+                    ps.color_min, ps.color_max, ps.iso_material)
+            };
+            match mesh {
+                Some(m) => crate::write_mesh_ply(&m, "migration_surface.ply"),
                 None => Err("migration surface build returned None".to_string()),
             }
         }
@@ -1093,9 +1210,10 @@ fn export_migration_ply(cube: &Option<Res<crate::CubeResource>>, ps: &crate::Pes
             let abs = std::env::current_dir()
                 .map(|d| d.join("migration_surface.ply"))
                 .unwrap_or_else(|_| std::path::PathBuf::from("migration_surface.ply"));
-            eprintln!("[mode8] exported {} ({} verts, {} tris)", abs.display(), nv, nt);
+            eprintln!("[mode{}] exported {} ({} verts, {} tris)",
+                if raw { 9 } else { 8 }, abs.display(), nv, nt);
         }
-        Err(e) => eprintln!("[mode8] export failed: {}", e),
+        Err(e) => eprintln!("[mode{}] export failed: {}", if raw { 9 } else { 8 }, e),
     }
 }
 
@@ -1524,3 +1642,5 @@ fn supercell_section_ui(ui: &mut egui::Ui, s: &mut SlabState, c: Option<&crate::
             .color(egui::Color32::from_rgb(255, 90, 90)));
     }
 }
+
+
